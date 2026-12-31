@@ -1,0 +1,4 @@
+#!/bin/bash
+# Work Codex, yolo mode. Extra args are passed through: cyw resume
+set -euo pipefail
+exec "$HOME/.local/bin/codex-account" work "$@"

@@ -1,0 +1,22 @@
+#!/bin/bash
+# Start Claude on one signed-in account with --dangerously-skip-permissions.
+# Each account keeps its own login, the way Codex does. A session stays on
+# the home it started with.
+set -euo pipefail
+
+want=${1:-}
+shift || true
+
+if [[ -z $want ]]; then
+  echo "Usage: claude-account <personal|work> [claude args...]" >&2
+  exit 1
+fi
+
+home=$("$HOME/.local/bin/claude-account-home" "$want")
+
+if [[ $home == - ]]; then
+  # Primary Claude must stay implicit so ~/.claude.json is used.
+  exec env -u CLAUDE_CONFIG_DIR OMARCHY_AGENT_CLAUDE_HOME= claude --dangerously-skip-permissions "$@"
+else
+  exec env CLAUDE_CONFIG_DIR="$home" OMARCHY_AGENT_CLAUDE_HOME="$home" claude --dangerously-skip-permissions "$@"
+fi

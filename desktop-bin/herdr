@@ -1,0 +1,688 @@
+#!/usr/bin/env python3
+"""herdr for Herdr Desktop: the same team commands, run against the desktop app.
+
+agent-team --desktop puts this folder first on PATH in its panes, so `herdr agent
+prompt`, `herdr pane list` and the rest work there as they do in terminal Herdr.
+It covers the commands a team uses and refuses the others. It never falls
+through to terminal Herdr, which can't see Desktop panes.
+
+  herdr workspace list | create [--cwd D] [--label T] [--env K=V] [--no-focus]
+                  | get ID | focus ID | rename ID LABEL
+  herdr pane list [--workspace ID] | get P | current | rename P LABEL | close P
+             split [P|--current] --direction right|down [--cwd D] [--env K=V]
+             read P [--lines N] | run P COMMAND | send-text P TEXT | send-keys P KEY...
+  herdr agent list | get A | read A [--lines N] | send-keys A KEY... | focus A
+              prompt A TEXT [--wait] [--until STATUS]... [--timeout MS]
+              wait A [--until STATUS]... [--timeout MS] | rename A NAME
+              start NAME --kind KIND --pane P [--timeout MS] [-- ARGS...]
+
+A pane ID is its terminal address, such as t7. A workspace is a Desktop space.
+Underneath are `hc` (terminals and agents) and `herdr-app` (the window). A machine
+that Desktop shows from another computer has no window of its own. There, spaces
+and panes are written to the layout `hc` keeps, which every connected Desktop shows.
+"""
+import glob, json, os, re, shlex, shutil, subprocess, sys, time, uuid
+
+HOME = os.path.expanduser("~")
+BIN = os.path.join(HOME, ".local/bin")
+KINDS = {"codex", "claude", "agy", "grok"}
+SHELLS = {"bash", "zsh", "fish", "sh", "dash", "nu", "ksh"}
+SETTLED = ["idle", "done", "blocked"]
+
+
+class Fail(Exception):
+    def __init__(self, code, message):
+        self.code, self.message = code, message
+
+
+def tool(name):
+    path = os.path.join(BIN, name)
+    return path if os.path.exists(path) else name
+
+
+def call(argv, code, stdin=None):
+    # Without HC_TERMINAL_ID a message arrives as plain text, as in terminal Herdr.
+    env = {k: v for k, v in os.environ.items() if k != "HC_TERMINAL_ID"}
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=120, input=stdin)
+    except FileNotFoundError:
+        raise Fail("not_installed", f"{argv[0]} is not installed.")
+    except subprocess.TimeoutExpired:
+        raise Fail("timeout", f"{os.path.basename(argv[0])} did not answer.")
+    if done.returncode:
+        text = (done.stderr.strip() or done.stdout.strip())
+        try:
+            err = json.loads(text)["error"]
+            if isinstance(err, dict):
+                raise Fail(err.get("kind", code), err.get("message", text))
+            text = err
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise Fail(code, text)
+    return done.stdout
+
+
+def hc(*args):
+    return call([tool("hc"), *args], "hc_failed")
+
+
+def send(term, text):
+    """Type text and press Enter. Desktop refuses, typing nothing, while a program is still drawing its first screen."""
+    for left in range(30, -1, -1):
+        try:
+            return hc("send", term, text)
+        except Fail as e:
+            if e.code != "unavailable" or "still starting" not in e.message or not left:
+                raise
+            time.sleep(1)
+
+
+def app(command, **args):
+    out = call([tool("herdr-app"), "do", command, json.dumps(args)], "app_failed")
+    return json.loads(out) if out.strip().startswith("{") else {}
+
+
+def window_spaces():
+    """What the window on this computer shows, or None when there is no window."""
+    try:
+        return json.loads(call([tool("herdr-app"), "ls"], "app_not_running"))["spaces"]
+    except Fail as e:
+        if e.code in ("app_not_running", "not_installed"):
+            return None
+        raise
+
+
+def shown_elsewhere():
+    """True when another computer's Desktop shows this machine, so no window is needed here."""
+    return bool(os.environ.get("HC_TERMINAL_ID")) or not shutil.which(tool("herdr-app"))
+
+
+def rpc(method, **params):
+    ask = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    answer = json.loads(call([tool("hc"), "connect"], "hc_failed", ask + "\n").splitlines()[0])
+    if "error" in answer:
+        err = answer["error"]
+        raise Fail((err.get("data") or {}).get("kind", "hc_failed"), err.get("message", "hc refused."))
+    return answer["result"]
+
+
+def edit_layout(change):
+    """Apply change(spaces) to this machine's layout. Try again if someone else wrote first."""
+    for _ in range(20):
+        doc = rpc("doc.get", name="herdr-app")
+        value = doc["value"] or {"spaces": []}
+        result = change(value["spaces"])
+        try:
+            rpc("doc.set", name="herdr-app", value=value, version=doc["version"])
+            return result
+        except Fail as e:
+            if e.code != "conflict":
+                raise
+        time.sleep(0.1)
+    raise Fail("conflict", "The Desktop layout kept changing. Try again.")
+
+
+def blocks(node):
+    if node.get("type") == "block":
+        return [node]
+    return [b for c in node.get("children", []) for b in blocks(c)]
+
+
+def find_block(tree, seat):
+    """(parent, index) of a pane in the layout."""
+    todo = [t["root"] for s in tree for t in s["tabs"]]
+    while todo:
+        node = todo.pop()
+        for i, c in enumerate(node.get("children", [])):
+            if c["id"] == seat:
+                return node, i
+            todo.append(c)
+    raise Fail("not_found", "That pane is no longer in the Desktop layout.")
+
+
+def weights(node):
+    """Give every child of a row or column an explicit share."""
+    kids = node["children"]
+    if not all("weight" in c.get("size", {}) for c in kids):
+        for c in kids:
+            c["size"] = {"weight": 1 / len(kids)}
+    return kids
+
+
+def layout_spaces():
+    out = []
+    for s in (rpc("doc.get", name="herdr-app")["value"] or {"spaces": []})["spaces"]:
+        tabs = [{"id": t["id"], "terminals": [{"terminal": b["content"]["terminal"], "pane": b["id"]}
+                 for b in blocks(t["root"]) if (b.get("content") or {}).get("terminal")]} for t in s["tabs"]]
+        out.append({"id": s["id"], "name": s.get("name") or "", "folder": s.get("folder") or "", "active": False, "tabs": tabs})
+    return out
+
+
+def spaces():
+    found = window_spaces()
+    return layout_spaces() if found is None else found
+
+
+def new_terminal(cwd, argv, space, tab):
+    out = json.loads(hc("run", "--json", "--bg", "--keep", "--no-parent", "--no-notify", "--cwd", cwd,
+                        "--label", f"herdr.space={space}", "--label", f"herdr.tab={tab}", "--", *argv))
+    return out["address"]
+
+
+def new_space(name, folder, argv):
+    """What space.new does, for a machine without a window."""
+    space, tab, seat = "sp" + uuid.uuid4().hex, "t" + uuid.uuid4().hex, "p" + uuid.uuid4().hex
+    term = new_terminal(folder, argv, space, tab)
+    root = {"id": tab, "type": "row", "children": [{"id": seat, "type": "block", "content": {"terminal": term}}]}
+    edit_layout(lambda tree: tree.append({"id": space, "name": name, "folder": folder,
+                                          "tabs": [{"id": tab, "name": "", "root": root}]}))
+    return {"space": space, "terminal": term}
+
+
+def split_layout(src, direction, cwd, argv):
+    """What pane.split does, for a machine without a window."""
+    term, seat = new_terminal(cwd, argv, src["workspace_id"], src["tab_id"]), "p" + uuid.uuid4().hex
+
+    def change(tree):
+        parent, i = find_block(tree, src["_seat"])
+        new, kind = {"id": seat, "type": "block", "content": {"terminal": term}}, "row" if direction == "right" else "column"
+        if parent["type"] != kind:
+            old = parent["children"][i]
+            box = {"id": "s" + uuid.uuid4().hex, "type": kind, "children": [old]}
+            if "size" in old:
+                box["size"] = old.pop("size")
+            parent["children"][i] = box
+            parent, i = box, 0
+        half = weights(parent)[i]["size"]["weight"] / 2
+        parent["children"][i]["size"] = {"weight": half}
+        parent["children"].insert(i + 1, {**new, "size": {"weight": half}})
+
+    try:
+        edit_layout(change)
+    except Fail:
+        hc("kill", term)
+        raise
+    return {"terminal": term, "pane": seat}
+
+
+def drop_block(seat):
+    """What closing a pane does to the layout, for a machine without a window."""
+    def prune(node):
+        node["children"] = [c for c in node["children"] if c["id"] != seat and (c["type"] == "block" or prune(c))]
+        return node["children"]
+
+    def change(tree):
+        for s in tree:
+            s["tabs"] = [t for t in s["tabs"] if prune(t["root"])]
+        tree[:] = [s for s in tree if s["tabs"]]
+
+    edit_layout(change)
+
+
+def info(term):
+    return json.loads(hc("get", term, "--json"))
+
+
+def open_files(pid):
+    """Paths a process has open."""
+    if not os.path.isdir("/proc"):  # macOS
+        out = subprocess.run(["/usr/sbin/lsof", "-p", str(pid), "-Fn"], capture_output=True, text=True).stdout
+        return [line[1:] for line in out.splitlines() if line.startswith("n")]
+    found = []
+    for fd in glob.glob(f"/proc/{pid}/fd/*"):
+        try:
+            found.append(os.readlink(fd))
+        except OSError:
+            pass
+    return found
+
+
+def session_id(kind, pid):
+    """The conversation a running CLI has open, or None before its first turn."""
+    try:
+        if kind == "claude":
+            env = {}
+            if os.path.isdir("/proc"):  # a Mac has only the one Claude home
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    env = dict(e.split(b"=", 1) for e in f.read().split(b"\0") if b"=" in e)
+            base = env.get(b"CLAUDE_CONFIG_DIR", b"").decode() or os.path.join(HOME, ".claude")
+            for root in dict.fromkeys([base, os.path.join(HOME, ".claude")]):
+                path = os.path.join(root, "sessions", f"{pid}.json")
+                if os.path.exists(path):
+                    with open(path) as f:
+                        return json.load(f).get("sessionId")
+        elif kind == "codex":
+            for path in open_files(pid):
+                m = re.search(r"/rollout-.*?-([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$", path)
+                if m:
+                    return m[1]
+        elif kind == "grok":
+            with open(os.path.join(HOME, ".grok/active_sessions.json")) as f:
+                return next((s["session_id"] for s in json.load(f) if s.get("pid") == pid), None)
+        elif kind == "agy" and not os.path.isdir("/proc"):  # macOS
+            for path in open_files(pid):
+                if re.search(r"/antigravity-cli/presence/[^/]+\.lock$", path):
+                    return os.path.basename(path)[:-5]
+        elif kind == "agy":
+            held = set()
+            with open("/proc/locks") as f:
+                for line in f:
+                    p = line.split()
+                    if "->" not in p and p[4] == str(pid):
+                        held.add(int(p[5].rsplit(":", 1)[1]))
+            for path in glob.glob(os.path.join(HOME, ".gemini/antigravity-cli/presence/*.lock")):
+                if os.stat(path).st_ino in held:
+                    return os.path.basename(path)[:-5]
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    return None
+
+
+def describe(term, where=None):
+    """One pane in the shape terminal Herdr reports it."""
+    d = info(term)
+    if d.get("state", "live") != "live":
+        raise Fail("not_found", f"{term} has ended.")
+    labels, front = d.get("labels") or {}, d.get("foreground") or {}
+    kind = front.get("name") if front.get("name") in KINDS else None
+    if not kind and front.get("name") not in SHELLS:
+        kind = labels.get("team.kind")
+    if where is None:
+        where = next(((s, t, p) for s in spaces() for t in s["tabs"] for p in t["terminals"]
+                      if p["terminal"] == term), ({}, {}, {}))
+    space, tab, seat = where
+    out = {
+        "pane_id": term, "terminal_id": f"{term}@{d.get('created_ms')}",
+        "workspace_id": space.get("id") or labels.get("herdr.space"),
+        "tab_id": tab.get("id") or labels.get("herdr.tab"),
+        "cwd": d.get("cwd"), "foreground_cwd": front.get("cwd") or d.get("cwd"),
+        "terminal_title": d.get("title"), "_seat": seat.get("pane"),
+    }
+    if labels.get("team.label"):
+        out["label"] = labels["team.label"]
+    if kind:
+        said = (d.get("status") or {}).get("state")
+        # A CLI that has not said anything yet is not ready for a prompt.
+        out.update(agent=kind, agent_status={"error": "idle"}.get(said, said or "unknown"), _turn=d.get("turn", 0))
+        if said == "error":  # it takes prompts again, but its last turn failed
+            out["last_turn"] = "error"
+        if labels.get("team.name"):
+            out["name"] = labels["team.name"]
+        sid = session_id(kind, front.get("pid"))
+        if sid:
+            out["agent_session"] = {"agent": kind, "kind": "id", "source": "herdr-desktop", "value": sid}
+        message = (d.get("status") or {}).get("msg")
+        if message:
+            out["status_message"] = message
+    return out
+
+
+def panes(workspace=None):
+    found = []
+    for s in spaces():
+        if workspace and s["id"] != workspace:
+            continue
+        for t in s["tabs"]:
+            for p in t["terminals"]:
+                if p.get("terminal") and "/" not in p["terminal"]:
+                    try:
+                        found.append(describe(p["terminal"], (s, t, p)))
+                    except Fail:
+                        pass  # closed while we were looking
+    return found
+
+
+def public(d):
+    return {k: v for k, v in d.items() if not k.startswith("_")}
+
+
+def target(name, agent=False):
+    if re.fullmatch(r"t[0-9a-z]+", name or ""):
+        try:
+            d = describe(name)
+        except Fail as e:
+            if e.code != "not_found":
+                raise
+            d = None
+    else:
+        same = [p for p in panes() if p.get("name") == name and name]
+        if len(same) > 1:
+            raise Fail("ambiguous", f"More than one agent is named {name}. Use its pane ID.")
+        d = same[0] if same else None
+    if not d:
+        raise Fail("not_found", f"No Desktop pane or agent {name}. See: herdr pane list")
+    if agent and not d.get("agent"):
+        raise Fail("agent_not_found", f"No agent is running in pane {d['pane_id']}.")
+    return d
+
+
+def parse(args, flags=(), switches=(), many=()):
+    opts, rest = {m: [] for m in many}, []
+    args = list(args)
+    while args:
+        a = args.pop(0)
+        if a == "--":
+            opts["--"] = args
+            break
+        if a in switches:
+            opts[a] = True
+        elif a in flags or a in many:
+            if not args:
+                raise Fail("usage", f"{a} needs a value.")
+            v = args.pop(0)
+            opts[a].append(v) if a in many else opts.__setitem__(a, v)
+        elif a.startswith("--"):
+            raise Fail("unsupported", f"{a} is not available in Herdr Desktop.")
+        else:
+            rest.append(a)
+    return opts, rest
+
+
+def need(rest, count, usage):
+    if len(rest) < count:
+        raise Fail("usage", f"usage: herdr {usage}")
+    return rest
+
+
+def wait_for(term, until, timeout_ms, since=None):
+    """Wait for a status. With `since`, only activity after that turn counts."""
+    deadline = time.time() + timeout_ms / 1000 if timeout_ms else None
+    start, active = time.time(), since is None
+    while True:
+        d = target(term, agent=True)
+        status = d["agent_status"]
+        if not active and (status in ("working", "blocked") or d["_turn"] > since):
+            active = True
+        if active and status in until:
+            return d
+        # After a prompt, a CLI may report a finished turn as idle instead of done.
+        if since is not None and d["_turn"] > since and status == "idle" and "done" in until:
+            return d
+        if not active and time.time() - start > 15:
+            raise Fail("agent_prompt_stalled", f"{term} shows no activity. Read the pane before sending again.")
+        if deadline and time.time() > deadline:
+            raise Fail("timeout", f"{term} is still {status}.")
+        time.sleep(0.4)
+
+
+def pane_shell(cwd, envs):
+    """A shell in cwd with the pane's environment and this command first on PATH."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    path = os.pathsep.join([here] + [p for p in os.environ.get("PATH", "").split(os.pathsep) if p and p != here])
+    return ["env", "-C", cwd, f"PATH={path}", *envs, os.environ.get("SHELL") or "bash", "-i"]
+
+
+def resize(seat, new_seat, ratio):
+    """Give the first of two neighbouring panes this share of their joint width or height."""
+    def change(tree):
+        parent, i = find_block(tree, seat)
+        kids = weights(parent)
+        if i + 1 >= len(kids) or kids[i + 1]["id"] != new_seat:
+            raise Fail("not_found", "The new pane is not in the layout yet.")
+        both = kids[i]["size"]["weight"] + kids[i + 1]["size"]["weight"]
+        kids[i]["size"] = {"weight": both * ratio}
+        kids[i + 1]["size"] = {"weight": both * (1 - ratio)}
+
+    for left in range(20, -1, -1):  # the window writes its split a moment later
+        try:
+            return edit_layout(change)
+        except Fail as e:
+            if e.code != "not_found" or not left:
+                raise
+            time.sleep(0.15)
+
+
+def set_label(d, text):
+    hc("label", d["pane_id"], f"team.label={text}")
+    if not d["_seat"]:
+        return
+    if window_spaces() is not None:
+        app("pane.rename", pane=d["_seat"], name=text)
+        return
+
+    def change(tree):
+        parent, i = find_block(tree, d["_seat"])
+        parent["children"][i].pop("title", None)
+        if text:
+            parent["children"][i]["title"] = text
+
+    edit_layout(change)
+
+
+def workspace_info(s):
+    return {"workspace_id": s["id"], "label": s["name"], "focused": s["active"], "cwd": s["folder"],
+            "tab_count": len(s["tabs"]), "pane_count": sum(len(t["terminals"]) for t in s["tabs"])}
+
+
+def find_space(wid):
+    s = next((s for s in spaces() if s["id"] == wid), None)
+    if not s:
+        raise Fail("not_found", f"No Desktop space {wid}.")
+    return s
+
+
+def workspace(verb, args):
+    if verb in ("list", "create", "focus") and window_spaces() is None:
+        if not shown_elsewhere():
+            raise Fail("app_not_running", "Herdr Desktop is not open.")
+        if verb == "focus":
+            raise Fail("no_window", "This machine has no Desktop window. Click the space in Desktop's sidebar.")
+    if verb == "list":
+        return {"workspaces": [workspace_info(s) for s in spaces() if not s.get("machine")]}
+    if verb == "create":
+        o, _ = parse(args, ("--cwd", "--label"), ("--focus", "--no-focus"), ("--env",))
+        cwd = os.path.abspath(o.get("--cwd") or os.getcwd())
+        name, argv = o.get("--label") or os.path.basename(cwd), pane_shell(cwd, o["--env"])
+        if window_spaces() is None:
+            made = new_space(name, cwd, argv)
+        else:
+            made = app("space.new", name=name, folder=cwd, machine="", argv=argv, focus="--no-focus" not in o)
+        return {"workspace": workspace_info(find_space(made["space"])), "root_pane": public(target(made["terminal"]))}
+    if verb == "get":
+        return {"workspace": workspace_info(find_space(need(args, 1, "workspace get ID")[0]))}
+    if verb == "focus":
+        app("space.select", id=need(args, 1, "workspace focus ID")[0])
+        return {}
+    if verb == "rename":
+        need(args, 2, "workspace rename ID LABEL")
+        if window_spaces() is not None:
+            app("space.rename", id=args[0], name=args[1])
+            return {}
+        find_space(args[0])
+        edit_layout(lambda tree: [s.update(name=args[1]) for s in tree if s["id"] == args[0]])
+        return {}
+    raise Fail("unsupported", f"'herdr workspace {verb}' is not available in Herdr Desktop.")
+
+
+def current():
+    if not os.environ.get("HC_TERMINAL_ID"):
+        raise Fail("not_found", "This command is not running in a Desktop pane.")
+    return os.environ["HC_TERMINAL_ID"]
+
+
+def read(term, args):
+    o, _ = parse(args, ("--lines", "--source", "--format"))
+    if o.get("--format", "text") != "text":
+        raise Fail("unsupported", "Herdr Desktop reads are text only.")
+    if o.get("--source") in ("visible", "detection"):
+        text = hc("read", term)
+    else:
+        text = hc("read", "--lines", o.get("--lines", "200"), term)
+    lines = [l.rstrip() for l in text.rstrip().splitlines()]
+    print("\n".join(lines[-int(o["--lines"]):] if "--lines" in o else lines))
+
+
+def pane(verb, args):
+    if verb == "list":
+        o, _ = parse(args, ("--workspace",))
+        return {"panes": [public(p) for p in panes(o.get("--workspace"))]}
+    if verb == "split":
+        o, rest = parse(args, ("--pane", "--direction", "--cwd", "--ratio"), ("--current", "--focus", "--no-focus"), ("--env",))
+        src = target(rest[0] if rest else o.get("--pane") or current())
+        cwd = os.path.abspath(o.get("--cwd") or src["cwd"])
+        direction = o.get("--direction", "right")
+        argv = pane_shell(cwd, o["--env"])
+        if window_spaces() is None:
+            made = split_layout(src, direction, cwd, argv)
+        else:
+            made = app("pane.split", direction=direction, pane=src["_seat"], argv=argv)
+        if abs(float(o.get("--ratio", 0.5)) - 0.5) > 0.01:
+            try:
+                resize(src["_seat"], made["pane"], float(o["--ratio"]))
+            except Fail:
+                pass  # the pane is open; only its width is off
+        return {"pane": public(target(made["terminal"]))}
+    if verb == "current":
+        o, _ = parse(args, ("--pane",), ("--current",))
+        return {"pane": public(target(o.get("--pane") or current()))}
+    if verb == "report-metadata":
+        return {}  # Desktop names agents itself
+    need(args, 1, f"pane {verb} PANE")
+    d = target(args[0])
+    if verb == "get":
+        return {"pane": public(d)}
+    if verb == "read":
+        return read(d["pane_id"], args[1:])
+    if verb == "rename":
+        set_label(d, "" if need(args, 2, "pane rename PANE LABEL")[1] == "--clear" else args[1])
+        return {}
+    if verb == "run":
+        if d.get("agent"):
+            raise Fail("pane_busy", f"{d['agent']} is running in {d['pane_id']}.")
+        send(d["pane_id"], need(args, 2, "pane run PANE COMMAND")[1])
+        return {}
+    if verb == "send-text":
+        raise Fail("unsupported", "Use 'herdr agent prompt', or 'herdr pane run' at a shell.")
+    if verb == "send-keys":
+        hc("keys", d["pane_id"], *need(args, 2, "pane send-keys PANE KEY...")[1:])
+        return {}
+    if verb == "close":
+        if window_spaces() is not None:
+            try:
+                app("pane.close", pane=d["_seat"])
+            except Fail as e:
+                # The last pane takes its space with it, and Desktop wants that confirmed.
+                if "space.close" not in e.message or len(panes(d["workspace_id"])) != 1:
+                    raise
+                app("space.close", id=d["workspace_id"], confirmed=True)
+            return {}
+        hc("kill", d["pane_id"])
+        drop_block(d["_seat"])
+        return {}
+    raise Fail("unsupported", f"'herdr pane {verb}' is not available in Herdr Desktop.")
+
+
+def agent(verb, args):
+    if verb == "list":
+        return {"agents": [public(p) for p in panes() if p.get("agent")]}
+    need(args, 1, f"agent {verb} AGENT")
+    if verb == "start":
+        o, rest = parse(args, ("--kind", "--pane", "--timeout"))
+        name, kind = need(rest, 1, "agent start NAME --kind KIND --pane PANE")[0], o.get("--kind")
+        if kind not in KINDS:
+            raise Fail("unsupported", f"Kind must be one of: {', '.join(sorted(KINDS))}.")
+        d = target(o.get("--pane") or "")
+        if d.get("agent"):
+            raise Fail("pane_busy", f"{d['agent']} is already running in {d['pane_id']}.")
+        term = d["pane_id"]
+        hc("label", term, f"team.name={name}", f"team.kind={kind}")
+        # Codex's shared server would run its commands outside this pane.
+        argv = [kind] + (["--no-daemon"] if kind == "codex" else []) + o.get("--", [])
+        for _ in range(40):  # let the shell reach its prompt
+            if hc("read", term).strip():
+                break
+            time.sleep(0.25)
+        send(term, " " + shlex.join(argv))
+        deadline = time.time() + int(o.get("--timeout", 30000)) / 1000
+        while time.time() < deadline:
+            d = describe(term)
+            if d.get("agent") == kind:
+                if d["agent_status"] in ("idle", "done"):
+                    return {"agent": public(d)}
+                if d["agent_status"] == "blocked":
+                    break
+            time.sleep(0.5)
+        raise Fail("agent_not_ready", f"{kind} in {term} is not ready. Look at its pane.")
+    d = target(args[0], agent=True)
+    term = d["pane_id"]
+    if verb == "get":
+        return {"agent": public(d)}
+    if verb == "read":
+        return read(term, args[1:])
+    if verb == "send-keys":
+        hc("keys", term, *need(args, 2, "agent send-keys AGENT KEY...")[1:])
+        return {}
+    if verb == "focus":
+        if window_spaces() is None:
+            raise Fail("no_window", "This machine has no Desktop window. Click the agent in Desktop's sidebar.")
+        app("agent.focus", terminal=term)
+        return {}
+    if verb == "rename":
+        new = need(args, 2, "agent rename AGENT NAME")[1]
+        hc("label", term, "team.name=" + ("" if new == "--clear" else new))
+        return {}
+    if verb == "wait":
+        o, _ = parse(args[1:], ("--timeout",), (), ("--until",))
+        return {"agent": public(wait_for(term, o["--until"] or SETTLED, int(o.get("--timeout", 0))))}
+    if verb == "prompt":
+        o, rest = parse(args[1:], ("--timeout",), ("--wait",), ("--until",))
+        text = need(rest, 1, "agent prompt AGENT TEXT")[0]
+        if d["agent_status"] == "blocked":
+            raise Fail("agent_blocked", f"{term} is waiting on an approval or question. Nothing was sent.")
+        if d["agent_status"] == "unknown":
+            raise Fail("agent_not_ready", f"{term} has not reported that it is ready. Nothing was sent.")
+        send(term, text)
+        if "--wait" in o or o["--until"]:
+            since = None if d["agent_status"] == "working" else d["_turn"]
+            return {"agent": public(wait_for(term, o["--until"] or SETTLED, int(o.get("--timeout", 0)), since))}
+        return {"agent": public(describe(term))}
+    raise Fail("unsupported", f"'herdr agent {verb}' is not available in Herdr Desktop.")
+
+
+SKILL = """# Herdr team commands in Herdr Desktop
+
+You are in a Herdr Desktop pane. `herdr` here is an adapter that runs the usual
+team commands against Desktop. HERDR_ENV and HERDR_PANE_ID are not set; your pane
+ID is $HC_TERMINAL_ID. Terminal Herdr (/usr/bin/herdr) can't see these panes, so
+don't use it for this team.
+
+- Pane IDs look like t7. Workspace IDs are Desktop space IDs. Take both from
+  `herdr agent get` and `herdr pane list --workspace ID`.
+- Prompt a worker with `herdr agent prompt t7 "..." --wait --until working --until
+  done --until blocked --timeout 30000`. It refuses an agent at an approval prompt.
+- Read with `herdr agent read t7 --lines 80`; check state with `herdr agent get t7`.
+- Status is idle, working, done, blocked or unknown. unknown means the CLI has not
+  reported yet, often because it is at a startup question: read the pane.
+- A timeout doesn't prove the prompt was lost. Read the pane before sending again.
+- Use the visible team panes. Don't start hidden workers with `hc run`.
+"""
+
+
+def main():
+    args = sys.argv[1:]
+    if args[:1] == ["--skill"]:
+        print(SKILL + "\nCommands:\n" + __doc__.split("\n\n", 2)[2])
+        return 0
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    groups = {"workspace": workspace, "pane": pane, "agent": agent}
+    if args[0] not in groups or len(args) < 2:
+        if args[0] in groups:
+            print(__doc__.strip())
+            return 0
+        args = args + [""]
+    try:
+        if args[0] not in groups:
+            raise Fail("unsupported", f"'herdr {args[0]}' is not available in Herdr Desktop. Run herdr --help.")
+        result = groups[args[0]](args[1], args[2:])
+    except Fail as e:
+        print(json.dumps({"error": {"code": e.code, "message": e.message}}), file=sys.stderr)
+        return 1
+    if result is not None:
+        print(json.dumps({"id": f"desktop:{args[0]}:{args[1]}", "result": result}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

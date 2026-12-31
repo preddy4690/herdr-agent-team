@@ -1,0 +1,523 @@
+#!/usr/bin/env bash
+# Open a Herdr workspace for a project with one pane per agent on the Team line
+# of PROJECT-KICKOFF.md, and start each agent's CLI in its pane.
+#
+#   agent-team [--continue|--new] [--handoff AGENT=personal|work] [--personal|--work] [--desktop] [--grid] [--dry-run] [AGENT=... ...] [PROJECT_DIR]
+#
+# Coordination is only for agent-team. cyp, cyw, cxp, cxw, and the other normal
+# CLI starts do not look up a mailbox or send a coordination prompt.
+# If this project already has a mailbox, agent-team continues the saved sessions
+# and reconnects that mailbox. --new starts fresh CLI sessions and still
+# reconnects the mailbox. With no mailbox, every agent starts fresh and the
+# coordinator is told to run the kickoff.
+# Continued sessions keep the account that started them. Fresh Claude and Codex
+# sessions ask whether to use personal or work accounts. Outside a terminal it
+# can't ask, so it uses personal. Every agent runs without permission prompts.
+# --personal        don't ask; Claude and Codex both on personal
+# --work            don't ask; Claude and Codex both on work
+# claude=work       that agent starts fresh on this account (also codex=, personal)
+# An agent on the Team line that isn't installed on this machine is skipped. The
+# coordinator has to be installed.
+# Each agent runs the model and effort set in team-models, next to this script.
+# --continue        every agent continues its most recent session in this folder
+# --new             start fresh CLI sessions even when a mailbox already exists
+# AGENT=SESSION_ID  that agent resumes exactly this session (e.g. codex=0199...)
+# AGENT=new         that agent starts fresh even with --continue
+# --handoff         replace one agent in the open team, on the other account,
+#                   and point that new session at the existing mailbox
+# --start           accepted for compatibility; agent-team always sends the
+#                   coordinator the kickoff or resume message
+# --desktop         open the team in Herdr Desktop instead of terminal Herdr. Every
+#                   other option works the same with it
+# --grid            two rows of panes instead of one column per agent
+# --dry-run         only show what would be opened
+set -euo pipefail
+# macOS comes with bash 3.2. Use the newer one from Homebrew there.
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do [ ! -x "$b" ] || exec "$b" "$0" "$@"; done
+  echo "agent-team needs a newer bash. Install it with: brew install bash" >&2; exit 2
+fi
+[ "$(uname)" != Darwin ] || PATH=$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+kickoff="$here/PROJECT-KICKOFF.md"
+start=false; continue_all=false; fresh=false; handoff=false; desktop=false; grid=false; dry=false; account=""; target=""
+declare -A pick=() acct=() named=()
+for arg in "$@"; do
+  case "$arg" in
+    --start) start=true ;;
+    --continue) continue_all=true ;;
+    --new) fresh=true ;;
+    --handoff) handoff=true ;;
+    --desktop) desktop=true ;;
+    --grid) grid=true ;;
+    --work) account=work ;;
+    --personal) account=personal ;;
+    --dry-run) dry=true ;;
+    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "Unknown option: $arg" >&2; exit 2 ;;
+    claude=personal|claude=work|codex=personal|codex=work) acct[${arg%%=*}]=${arg#*=}; named[${arg%%=*}]=${arg#*=}; pick[${arg%%=*}]=new ;;
+    *=*) pick[${arg%%=*}]=${arg#*=} ;;
+    *) target=$arg ;;
+  esac
+done
+dir=$(cd "${target:-$PWD}" && pwd)
+# Desktop has its own backend. desktop-bin/herdr takes the same commands for it, so
+# putting that folder on PATH, or taking it off, picks where this team opens.
+PATH=$(tr ':' '\n' <<<"$PATH" | grep -vxF "$here/desktop-bin" | paste -sd: -)
+app=Herdr; other_app="Herdr Desktop"; other=$here/desktop-bin/herdr; flag=""
+if $desktop; then
+  app="Herdr Desktop"; other_app="terminal Herdr"; other=$(command -v herdr || true); flag=" --desktop"
+  PATH=$here/desktop-bin:$PATH
+fi
+export PATH
+label=$(basename "$dir")
+focus=--focus; [ -n "${AGENT_TEAM_NO_FOCUS:-}" ] && focus=--no-focus
+mailbox=""
+if mailbox_out=$("$here/find-mailbox" "$dir"); then
+  mailbox=$mailbox_out
+else
+  mailbox_status=$?
+  [ "$mailbox_status" -eq 1 ] || exit "$mailbox_status"
+fi
+if [ -n "$mailbox" ] && ! $fresh && ! $handoff; then
+  continue_all=true
+fi
+
+read -ra team <<<"$(sed -n 's/^\*\*Team:\*\* *//p' "$kickoff" | sed 's/ —.*//; s/([^)]*)//g; s/,/ /g')"
+[ "${#team[@]}" -ge 2 ] || { echo "Could not read the Team line in $kickoff" >&2; exit 2; }
+
+# A team that includes Codex always starts it as supervisor.
+if [[ " ${team[*]} " == *" codex "* && ${team[0]} != codex ]]; then
+  workers=()
+  for name in "${team[@]}"; do
+    if [ "$name" != codex ]; then workers+=("$name"); fi
+  done
+  team=(codex "${workers[@]}")
+fi
+
+for name in "${!pick[@]}"; do
+  [[ " ${team[*]} " == *" $name "* ]] || { echo "'$name' is not on the Team line (${team[*]})." >&2; exit 2; }
+done
+
+# Print the agents installed on this machine. A pane's own shell can have more on
+# its PATH than this script does, so that shell is asked about the rest.
+installed() {
+  python3 - "$@" <<'PY'
+import os, shutil, subprocess, sys
+names = sys.argv[1:]
+found = {n for n in names if shutil.which(n)}
+rest = [n for n in names if n not in found]
+if rest:
+    test = "; ".join(f"command -v '{n}' >/dev/null 2>&1 && echo has:{n}" for n in rest)
+    try:
+        out = subprocess.run([os.environ.get("SHELL") or "/bin/bash", "-lic", test], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, start_new_session=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    found |= {n for n in rest if f"has:{n}" in out.split()}
+print(*(n for n in names if n in found))
+PY
+}
+have=" $(installed "${team[@]}") "; kept=(); skipped=()
+for name in "${team[@]}"; do
+  if [[ "$have" == *" $name "* ]]; then kept+=("$name"); else skipped+=("$name"); fi
+done
+if [[ "$have" != *" ${team[0]} "* ]]; then
+  echo "${team[0]} coordinates the team and isn't installed on this machine ($(uname -n)), so nothing was opened." >&2
+  exit 2
+fi
+for name in ${skipped[@]+"${skipped[@]}"}; do
+  [ -z "${pick[$name]:-}" ] || { echo "$name isn't installed on this machine ($(uname -n))." >&2; exit 2; }
+done
+team=("${kept[@]}")
+if [ "${#team[@]}" -lt 2 ]; then
+  echo "Only ${team[0]} is installed on this machine ($(uname -n)), so there is no team to open." >&2
+  exit 2
+fi
+# An older Codex has no --no-daemon and never tells Desktop when it is ready.
+if $desktop && [[ " ${team[*]} " == *" codex "* ]] && codex_help=$(codex --help 2>/dev/null) && [[ "$codex_help" != *--no-daemon* ]]; then
+  echo "$(codex --version 2>/dev/null | tail -1) is too old for Herdr Desktop. Update Codex on $(uname -n), or run agent-team without --desktop." >&2
+  exit 2
+fi
+if [ "${#skipped[@]}" -gt 0 ] && ! $handoff; then echo "Not installed here, so skipped: ${skipped[*]}"; fi
+absent=(); for name in "${skipped[@]}"; do absent+=(--absent "$name"); done
+
+json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" "${@:2}"; }
+
+herdr workspace list >/dev/null 2>&1 || {
+  if $desktop; then echo "Herdr Desktop is not open. Open it from the app launcher first." >&2
+  else echo "Herdr is not running. Run 'herdr' in a terminal first." >&2; fi
+  exit 2
+}
+# Herdr names a plain terminal after its folder, so only a workspace of that name
+# with agents in it counts as this team being open already.
+same_name=$(herdr workspace list | json "'\n'.join(w['workspace_id'] for w in d['result']['workspaces'] if w['label']==sys.argv[1])" "$label")
+with_agents=$(herdr agent list | json "'\n'.join({a['workspace_id'] for a in d['result']['agents']})")
+if ! $handoff; then
+  for id in $same_name; do
+    if grep -qxF "$id" <<<"$with_agents"; then
+      echo "The '$label' team is already open in $app. Switch to it, or close it first." >&2
+      echo "To move one agent to the other account, quit that agent and run: agent-team$flag --handoff codex=work" >&2
+      exit 2
+    fi
+  done
+  # One mailbox and one set of sessions, so the team can be open in only one app.
+  if [ -n "$other" ] && elsewhere=$("$other" agent list 2>/dev/null | jq -r --arg d "$dir" --arg l "$label-" \
+      '.result.agents[] | select((.name // "" | startswith($l)) and (.cwd==$d or .foreground_cwd==$d)) | "  \(.agent)  \(.pane_id)"') && [ -n "$elsewhere" ]; then
+    printf "The '%s' team is already open in %s. Close it there first:\n%s\n" "$label" "$other_app" "$elsewhere" >&2
+    exit 2
+  fi
+fi
+
+# A Codex session has to reopen on the account it belongs to, not the active one.
+codex_id=""; codex_home=""; codex_dir=""
+codex_choice=${pick[codex]:-}; [ -z "$codex_choice" ] && $continue_all && codex_choice=last
+case "$codex_choice" in
+  ""|new) ;;
+  last) IFS=$'\t' read -r codex_id codex_home codex_dir < <("$here/codex-session" "$dir") || true ;;
+  *)    IFS=$'\t' read -r codex_id codex_home codex_dir < <("$here/codex-session" "$dir" "$codex_choice") || true ;;
+esac
+
+# The same for Claude. It stops here if that account is not signed in.
+claude_id=""; claude_home=""; claude_account=""
+claude_choice=${pick[claude]:-}; [ -z "$claude_choice" ] && $continue_all && claude_choice=last
+if [[ " ${team[*]} " == *" claude "* && -n "$claude_choice" && "$claude_choice" != new ]]; then
+  [ "$claude_choice" = last ] && claude_choice=""
+  found=$("$here/claude-session" "$dir" "$claude_choice") || exit 4
+  IFS=$'\t' read -r claude_id claude_home _ claude_account <<<"$found" || true
+fi
+
+# Fresh sessions go on the personal or work account chosen for that agent,
+# whatever Omarchy's active account is.
+account_home() {
+  local found
+  found=$("$here/account-home" "$1" "${acct[$1]}") || return 1
+  [ "$1" = codex ] && [ "$found" = - ] && found=$HOME/.codex
+  echo "$found"
+}
+
+# Print "claude you@example.com" for one agent's personal or work account.
+account_label() {
+  local found email="(not signed in)"
+  if found=$("$here/account-home" "$1" "$2" 2>/dev/null); then email=$("$here/account-home" "$1" --email "$found"); fi
+  echo "$1 $email"
+}
+
+# Ask which accounts the fresh Claude and Codex sessions use.
+ask_accounts() {
+  local key i a w options=(personal work) line
+  [ "${#ask[@]}" -eq 2 ] && options+=("personal work" "work personal")
+  while true; do
+    echo "Which accounts should this team use?"
+    for i in "${!options[@]}"; do
+      read -ra w <<<"${options[$i]}"; line=""
+      for a in "${!ask[@]}"; do line+="$(printf '%-34s' "$(account_label "${ask[$a]}" "${w[$a]:-${w[0]}}")")"; done
+      case "${options[$i]}" in personal) a=Personal ;; work) a=Work ;; *) a=Mixed ;; esac
+      printf '  %d  %-9s %s\n' "$((i+1))" "$a" "$line"
+    done
+    printf 'Press 1-%d (Enter = 1, Ctrl+C cancels): ' "${#options[@]}"
+    read -rsn1 key || { echo; exit 1; }
+    key=${key:-1}; echo "$key"
+    [[ "$key" =~ ^[1-9]$ && "$key" -le "${#options[@]}" ]] || { echo; continue; }
+    read -ra w <<<"${options[$((key-1))]}"
+    for a in "${!ask[@]}"; do acct[${ask[$a]}]=${w[$a]:-${w[0]}}; done
+    for a in "${ask[@]}"; do account_home "$a" >/dev/null || { echo; continue 2; }; done
+    echo; return 0
+  done
+}
+
+ask=()
+if ! $handoff; then
+  for name in claude codex; do
+    [[ " ${team[*]} " == *" $name "* && -z "${acct[$name]:-}" ]] || continue
+    acct[$name]=${account:-personal}
+    id=${name}_id
+    [ -n "${!id}" ] || ask+=("$name")
+  done
+  if [ -z "$account" ] && [ "${#ask[@]}" -gt 0 ] && [ -t 0 ] && [ -t 1 ]; then ask_accounts; fi
+  if [[ " ${team[*]} " == *" claude "* && -z "$claude_id" ]]; then claude_home=$(account_home claude) || exit 4; fi
+  if [[ " ${team[*]} " == *" codex "* && -z "$codex_id" ]]; then codex_home=$(account_home codex) || exit 4; fi
+fi
+
+# Print who an agent is signed in as, for the summary.
+account_of() {
+  local home=$codex_home
+  case "$1" in
+    claude) home=$claude_home; [ -z "$claude_account" ] || { echo "$claude_account"; return 0; } ;;
+    codex) [ "$home" = "$HOME/.codex" ] && home=- ;;
+    *) return 0 ;;
+  esac
+  "$here/account-home" "$1" --email "$home"
+}
+
+# Print the extra environment an agent's pane needs, as herdr options.
+env_args() {
+  # Nothing in Desktop can tell Claude's grey suggestions from text you typed.
+  if [ "$1" = claude ] && $desktop; then printf '%s\n' --env CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false; fi
+  if [ "$1" = claude ] && [ -n "$claude_home" ]; then
+    if [ "$claude_home" = - ]; then printf '%s\n' --env OMARCHY_AGENT_CLAUDE_HOME=
+    else printf '%s\n' --env "CLAUDE_CONFIG_DIR=$claude_home" --env "OMARCHY_AGENT_CLAUDE_HOME=$claude_home"; fi
+  fi
+  [ "$1" = codex ] && [ -n "$codex_home" ] || return 0
+  local pin=$codex_home; [ "$pin" = "$HOME/.codex" ] && pin=""
+  printf '%s\n' --env "CODEX_HOME=$codex_home" --env "OMARCHY_AGENT_CODEX_HOME=$pin"
+}
+
+# List agents being continued that are still open in this folder. Codex is left
+# out: its windows share one background server, so it can be open twice.
+folder_of() {
+  if [ -d /proc/self ]; then readlink "/proc/$1/cwd" 2>/dev/null
+  else lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'; fi
+}
+still_open() {
+  local agent pid p title
+  for agent in "${team[@]}"; do
+    [ "$agent" != codex ] || continue
+    for pid in $(pgrep -u "$USER" -x "$agent" || true); do
+      [ "$(folder_of "$pid")" = "$dir" ] || continue
+      p=$pid; title=""
+      while [ "${p:-0}" -gt 1 ] && [ -z "$title" ]; do
+        title=$(jq -r --argjson p "$p" 'first(.[]|select(.pid==$p))|"workspace \((.workspace.id-1)%10+1): \(.title)"' <<<"$windows" 2>/dev/null || true)
+        p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ' || true)
+      done
+      echo "  $agent  ${title:-process $pid}"
+    done
+  done
+}
+
+# Print the option that turns off an agent's permission prompts.
+skip_prompts() {
+  case "$1" in
+    claude|agy) echo --dangerously-skip-permissions ;;
+    codex)      echo --yolo ;;
+    grok)       echo --always-approve ;;
+    *) echo "Don't know how to turn off permission prompts for $1; it will ask as usual." >&2 ;;
+  esac
+}
+
+# Print the options that set an agent's model and effort, from team-models.
+model_args() {
+  local model effort
+  read -r model effort < <(awk -v a="$1" '$1 == a { print $2, $3; exit }' "$here/team-models" 2>/dev/null) || return 0
+  [ "$model" = - ] && model=""; [ "$effort" = - ] && effort=""
+  case "$1" in
+    codex) echo ${model:+-m "$model"} ${effort:+-c "model_reasoning_effort=$effort"} ;;
+    claude|agy) echo ${model:+--model "$model"} ${effort:+--effort "$effort"} ;;
+    grok) echo ${model:+--model "$model"} ${effort:+--reasoning-effort "$effort"} ;;
+  esac
+}
+
+# Print the CLI arguments that resume a session, one per line. Empty means fresh.
+resume_args() {
+  local agent=$1 choice=${pick[$1]:-}
+  [ -z "$choice" ] && $continue_all && choice=last
+  case "$choice" in ""|new) return 0 ;; esac
+  case "$agent:$choice" in
+    claude:*)
+      if [ -n "$claude_id" ]; then printf '%s\n' --resume "$claude_id"
+      elif [ "$choice" = last ]; then echo --continue
+      else printf '%s\n' --resume "$choice"; fi ;;
+    codex:*)
+      if [ -n "$codex_id" ]; then printf '%s\n' resume -C "$codex_dir" "$codex_id"
+      elif [ "$choice" = last ]; then printf '%s\n' resume --last
+      else printf '%s\n' resume "$choice"; fi ;;
+    agy:last)    echo --continue ;;
+    agy:*)       printf '%s\n' --conversation "$choice" ;;
+    grok:last)   echo --continue ;;
+    grok:*)      printf '%s\n' --resume "$choice" ;;
+    *) echo "Don't know how to continue a $agent session; starting it fresh." >&2 ;;
+  esac
+}
+
+# Start one agent, retrying while its pane's shell is still coming up.
+start_agent() {
+  local out code
+  for _ in 1 2 3 4 5 6; do
+    out=$(herdr agent start "$1" --kind "$2" --pane "$3" -- "${@:4}" 2>&1) || true
+    code=$(json "d.get('error',{}).get('code','')" <<<"$out" 2>/dev/null || echo unknown)
+    [ -z "$code" ] && return 0
+    [ "$code" = agent_not_ready ] && return 1
+    sleep 1
+  done
+  return 1
+}
+
+handoff_agent=""
+handoff_account=""
+if $handoff; then
+  for name in codex claude; do
+    [ -n "${named[$name]:-}" ] || continue
+    [ -z "$handoff_agent" ] || { echo "Hand off one agent at a time." >&2; exit 2; }
+    handoff_agent=$name
+    handoff_account=${named[$name]}
+  done
+  [ -n "$handoff_agent" ] || { echo "Say which agent and account: agent-team$flag --handoff codex=work" >&2; exit 2; }
+  [ -n "$mailbox" ] || { echo "No mailbox for $dir. Start the team with agent-team first." >&2; exit 2; }
+fi
+
+windows=$(hyprctl clients -j 2>/dev/null || echo '[]')
+open=$(still_open)
+if $dry; then
+  if [ -n "$mailbox" ]; then echo "Mailbox: $mailbox (resume)"; else echo "Mailbox: none (kickoff)"; fi
+  if $handoff; then
+    echo "Would hand off $handoff_agent to $handoff_account in the open '$label' team."
+    exit 0
+  fi
+  echo "Would open '$label' ($dir) in $app:"
+  for name in "${team[@]}"; do
+    line=$(resume_args "$name" | tr '\n' ' '); who=$(account_of "$name")
+    echo "  $name $(skip_prompts "$name") $(model_args "$name") ${line:-(fresh)}${who:+ [account: $who]}"
+  done
+  [ -z "$open" ] || printf 'Close these first, so no conversation is open twice:\n%s\n' "$open"
+  exit 0
+fi
+if $handoff; then
+  [ -d "$mailbox/$handoff_agent" ] || { echo "Missing $mailbox/$handoff_agent. Ask the supervisor to recover the handoff first." >&2; exit 2; }
+  # Two projects can have the same basename. Never combine their panes.
+  candidates=()
+  for id in $same_name; do
+    matches=$(herdr pane list --workspace "$id" | json "'\n'.join(p['pane_id'] for p in d['result']['panes'] if p.get('label')==sys.argv[1] and p.get('workspace_id')==sys.argv[2] and sys.argv[3] in (p.get('cwd'),p.get('foreground_cwd')))" "$handoff_agent" "$id" "$dir")
+    for match in $matches; do candidates+=("$id $match"); done
+  done
+  [ "${#candidates[@]}" -eq 1 ] || { echo "Expected one verified $handoff_agent pane for $dir. Found ${#candidates[@]}. Check Herdr." >&2; exit 2; }
+  read -r workspace pane <<<"${candidates[0]}"
+  previous=$(herdr pane get "$pane")
+  running=$(jq -r '.result.pane.agent // empty' <<<"$previous")
+  terminal=$(jq -r '.result.pane.terminal_id // empty' <<<"$previous")
+  if [ -n "$running" ]; then
+    echo "Quit $handoff_agent in pane $pane first. A running session stays on the account it started with." >&2
+    exit 2
+  fi
+  case "$handoff_agent:$handoff_account" in
+    codex:work) launch=$HOME/.local/bin/cyw ;;
+    codex:personal) launch=$HOME/.local/bin/cyp ;;
+    claude:work) launch=$HOME/.local/bin/cxw ;;
+    claude:personal) launch=$HOME/.local/bin/cxp ;;
+    *) echo "Handoff supports codex or claude on personal or work." >&2; exit 2 ;;
+  esac
+  # Codex's shared server would run its commands outside the Desktop pane.
+  if $desktop && [ "$handoff_agent" = codex ]; then launch+=" --no-daemon"; fi
+  launch+=" $(model_args "$handoff_agent")"
+  herdr pane run "$pane" "$launch" >/dev/null
+  ready=false
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if herdr agent get "$pane" >/dev/null 2>&1; then ready=true; break; fi
+    sleep 1
+  done
+  if $ready; then
+    herdr agent wait "$pane" --until idle --until done --timeout 30000 >/dev/null || ready=false
+  fi
+  $ready || { echo "$handoff_agent did not become ready in pane $pane." >&2; exit 1; }
+  echo "Handed $handoff_agent to $handoff_account in pane $pane."
+  echo "Mailbox: $mailbox"
+  args=(--project "$dir" --coordinator "${team[0]}" --mailbox "$mailbox" --kickoff "$kickoff" --only "$handoff_agent" --started "$handoff_agent=$terminal" "${absent[@]}")
+  while IFS=$'\t' read -r agent pane_id; do
+    [ -n "$agent" ] && args+=("$agent=$pane_id")
+  done < <(herdr pane list --workspace "$workspace" | json "'\n'.join(p['label']+'\t'+p['pane_id'] for p in d['result']['panes'] if p.get('workspace_id')==sys.argv[1] and p.get('label') in sys.argv[2].split())" "$workspace" "${team[*]}")
+  "$here/connect-team" "${args[@]}"
+  exit $?
+fi
+if [ -n "$open" ]; then
+  printf 'These are still open outside this team. Exit them so no conversation is open twice:\n%s\n' "$open"
+  if [ -t 0 ]; then
+    echo "Waiting for them to close. Press Enter to open anyway, or Ctrl+C to cancel."
+    while [ -n "$(still_open)" ]; do read -r -t 1 && break; done
+  else
+    echo "Nothing was opened." >&2; exit 3
+  fi
+fi
+
+# Keep a leftover terminal of the same name from looking like the team.
+for id in $same_name; do herdr workspace rename "$id" "$label terminal" >/dev/null 2>&1 || true; done
+
+mapfile -t envs < <(env_args "${team[0]}")
+root=$(herdr workspace create --cwd "$dir" --label "$label" "${envs[@]}" $focus | json "d['result']['root_pane']['pane_id']")
+panes=("$root")
+# Desktop halves the pane it splits, so split the middle first, then each half.
+# That gives equal columns. Pane FROM holds the columns for agents FROM to TO.
+split_columns() {
+  local from=$1 to=$2 mid ratio envs
+  [ "$from" -lt "$to" ] || return 0
+  mid=$(( (from + to + 2) / 2 ))
+  ratio=$(awk -v a=$((mid - from)) -v n=$((to - from + 1)) 'BEGIN { printf "%.4f", a / n }')
+  mapfile -t envs < <(env_args "${team[$mid]}")
+  panes[$mid]=$(herdr pane split "${panes[$from]}" --direction right --ratio "$ratio" --cwd "$dir" "${envs[@]}" | json "d['result']['pane']['pane_id']")
+  split_columns "$from" $((mid - 1))
+  split_columns "$mid" "$to"
+}
+if $desktop && ! $grid; then split_columns 0 $(( ${#team[@]} - 1 )); fi
+for i in "${!team[@]}"; do
+  [ -z "${panes[$i]:-}" ] || continue
+  mapfile -t envs < <(env_args "${team[$i]}")
+  if ! $grid; then
+    # Equal columns: each split keeps 1/(panes still to place) for the pane on its left.
+    ratio=$(awk -v n=$(( ${#team[@]} - i + 1 )) 'BEGIN { printf "%.4f", 1 / n }')
+    panes+=("$(herdr pane split "${panes[$((i-1))]}" --direction right --ratio "$ratio" --cwd "$dir" "${envs[@]}" | json "d['result']['pane']['pane_id']")")
+    continue
+  fi
+  case "$i" in
+    1) from=$root; direction=right ;;
+    2) from=$root; direction=down ;;
+    *) from=${panes[$((i-2))]}; direction=down ;;
+  esac
+  panes+=("$(herdr pane split "$from" --direction "$direction" --cwd "$dir" "${envs[@]}" | json "d['result']['pane']['pane_id']")")
+done
+
+# A fresh CLI can lack a conversation ID until its first turn. Bind the
+# launch to the terminal that we created, before starting each CLI.
+terminals=()
+failed=(); continuing=()
+for i in "${!team[@]}"; do
+  mapfile -t extra < <(resume_args "${team[$i]}")
+  mode[$i]=fresh
+  if [ "${#extra[@]}" -gt 0 ]; then
+    mode[$i]="continuing ${pick[${team[$i]}]:-most recent session}"; continuing+=("${team[$i]}")
+  fi
+  terminals[$i]=$(herdr pane get "${panes[$i]}" | jq -r '.result.pane.terminal_id // empty')
+  herdr pane rename "${panes[$i]}" "${team[$i]}" >/dev/null 2>&1 || true
+  # Show just "claude" in Herdr's sidebar; the agent's real name stays "$label-claude".
+  herdr pane report-metadata "${panes[$i]}" --source agent-team --agent "${team[$i]}" --display-agent "${team[$i]}" >/dev/null 2>&1 || true
+  start_agent "$label-${team[$i]}" "${team[$i]}" "${panes[$i]}" $(skip_prompts "${team[$i]}") $(model_args "${team[$i]}") "${extra[@]}" &
+  pids[$i]=$!
+done
+for i in "${!team[@]}"; do wait "${pids[$i]}" || failed+=("${team[$i]}"); done
+# Desktop moves the cursor to each new pane. Put it back on the coordinator. On a
+# machine shown from another computer there is no window to move, so say where to look.
+
+where="is open in $app"
+if $desktop && [ "$focus" = --focus ] && [[ "$(herdr agent focus "${panes[0]}" 2>&1)" == *no_window* ]]; then
+  where="is ready. Click it in the $app sidebar, under this machine's name"
+fi
+
+echo "Workspace '$label' $where:"
+for i in "${!team[@]}"; do
+  role=worker; [ "$i" -eq 0 ] && role=coordinator
+  who=$(account_of "${team[$i]}")
+  echo "  ${team[$i]}  ${panes[$i]}  ($role, ${mode[$i]}${who:+, $who})"
+done
+if [ "${#failed[@]}" -gt 0 ]; then
+  echo "Not ready yet: ${failed[*]}. Check those panes; a CLI may be asking to trust the folder or sign in."
+fi
+if [ -n "$mailbox" ]; then echo "Mailbox: $mailbox"; else echo "Mailbox: none yet"; fi
+
+if [[ " ${failed[*]} " == *" ${team[0]} "* ]]; then
+  echo "Waiting for ${team[0]}. Answer whatever its pane is asking and the coordination message goes out by itself. Ctrl+C cancels."
+  herdr agent wait "${panes[0]}" --until idle --until done --timeout 900000 >/dev/null 2>&1 || true
+  if herdr agent get "${panes[0]}" 2>/dev/null | jq -r '.result.agent.agent_status' 2>/dev/null | grep -qxE 'idle|done'; then
+    failed=("${failed[@]:1}")
+  else
+    echo "${team[0]} did not become ready in ${panes[0]}, so it has not been told about the team. Fix what its pane shows, close this team and run agent-team again." >&2
+    exit 1
+  fi
+fi
+
+args=(--project "$dir" --coordinator "${team[0]}" --kickoff "$kickoff" "${absent[@]}")
+[ -n "$mailbox" ] && args+=(--mailbox "$mailbox")
+for i in "${!team[@]}"; do
+  if [[ " ${failed[*]} " == *" ${team[$i]} "* ]]; then
+    args+=(--pending "${team[$i]}=${panes[$i]}")
+    continue
+  fi
+  args+=(--started "${team[$i]}=${terminals[$i]}" "${team[$i]}=${panes[$i]}")
+done
+"$here/connect-team" "${args[@]}"

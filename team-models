@@ -1,0 +1,7 @@
+# The model and effort agent-team gives each agent, on every machine.
+# Change a line here. "-" leaves that choice to the CLI.
+# agent   model                 effort
+codex     gpt-6.3-astra         high
+claude    opus                  high
+agy       gemini-4-neon-high    -
+grok      grok-4.7              high

@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Put the team and handoff rules into each agent's own instructions.
+
+  team-rules [--check]
+
+The rules are the "Codex coordination in Herdr" section of PROJECT-KICKOFF.md.
+This writes the same section into the instruction files that Codex, Claude and
+Grok read on this machine, and leaves the rest of each file alone. An agent
+with no instruction file gets a link to ~/.agents/AGENTS.md. Files it changes
+are kept in ~/.local/state/agent-sync/.
+
+--check  only say what would change; exits 1 if anything would
+"""
+import os, re, shutil, sys, time
+
+home = os.path.expanduser("~")
+here = os.path.dirname(os.path.realpath(__file__))
+check = "--check" in sys.argv[1:]
+if set(sys.argv[1:]) - {"--check"}:
+    sys.exit(__doc__)
+title = "Codex coordination in Herdr"
+main = os.path.join(home, ".agents/AGENTS.md")
+others = [os.path.join(home, p) for p in (".codex/AGENTS.md", ".claude/CLAUDE.md", ".grok/AGENTS.md")]
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+found = re.search(rf"^### {title}\n+(.*?)(?=^#)", read(os.path.join(here, "PROJECT-KICKOFF.md")), re.M | re.S)
+if not found:
+    sys.exit("PROJECT-KICKOFF.md has no team rules section.")
+rules = f"## {title}\n\n{found[1].strip()}\n"
+backup = os.path.join(home, ".local/state/agent-sync", "rules-" + time.strftime("%Y%m%d-%H%M%S"))
+changed = False
+
+
+def report(path, what):
+    global changed
+    changed = True
+    print(f"  ~/{os.path.relpath(path, home)}: {'would get' if check else 'got'} {what}")
+
+
+def keep(path):
+    os.makedirs(backup, exist_ok=True)
+    shutil.copy2(path, os.path.join(backup, os.path.relpath(path, home).replace("/", "__")))
+
+
+def update(path):
+    old = read(path)
+    # Stop at a comment too: another tool may mark its own block right below.
+    section = re.compile(rf"^## {title}\n.*?(?=^#{{1,2}} |^<!--|\Z)", re.M | re.S)
+    if section.search(old):
+        new = section.sub(lambda m: rules + ("\n" if m.end() < len(old) else ""), old, count=1)
+    else:
+        new = (old.rstrip("\n") + "\n\n" if old.strip() else "") + rules
+    if new == old:
+        return
+    report(path, "the current team rules")
+    if check:
+        return
+    if old:
+        keep(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(new)
+
+
+update(main)
+seen = {os.path.realpath(main)}
+for path in others:
+    if not os.path.isdir(os.path.dirname(path)) or os.path.realpath(path) in seen:
+        continue
+    if read(path).strip():
+        seen.add(os.path.realpath(path))
+        update(os.path.realpath(path))
+        continue
+    report(path, "a link to ~/.agents/AGENTS.md")
+    if not check:
+        if os.path.lexists(path):
+            os.remove(path)  # empty, or a link that leads nowhere
+        os.symlink(main, path)
+sys.exit(1 if check and changed else 0)

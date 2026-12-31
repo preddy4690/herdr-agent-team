@@ -1,0 +1,4 @@
+#!/bin/bash
+# Work Claude, skip permissions. Extra args pass through: cxw --continue
+set -euo pipefail
+exec "$HOME/.local/bin/claude-account" work "$@"

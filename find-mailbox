@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Find the existing coordination mailbox for a project folder.
+
+  find-mailbox PROJECT_DIR
+
+Prints the absolute mailbox path. Exits 1 if none exists, or 2 if more than
+one mailbox matches. A normal CLI start does not call this.
+"""
+import os, re, subprocess, sys
+
+home = os.path.expanduser("~")
+state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local/state")
+root_dir = os.path.join(state, "agent-handoffs")
+project = os.path.realpath(sys.argv[1] if len(sys.argv) > 1 else os.getcwd())
+
+
+def git(cwd, *args):
+    try:
+        out = subprocess.check_output(["git", "-C", cwd, *args], stderr=subprocess.DEVNULL, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+    return out.strip()
+
+
+def norm_remote(url):
+    url = url.strip().lower()
+    url = re.sub(r"\.git$", "", url)
+    url = re.sub(r"^git@([^:]+):", r"\1/", url)
+    url = re.sub(r"^ssh://git@", "", url)
+    url = re.sub(r"^https?://", "", url)
+    return url.strip("/")
+
+
+def project_roots(path):
+    roots = {path}
+    top = git(path, "rev-parse", "--show-toplevel")
+    if top:
+        roots.add(os.path.realpath(top))
+    common = git(path, "rev-parse", "--git-common-dir")
+    if common:
+        common = os.path.realpath(common if os.path.isabs(common) else os.path.join(path, common))
+        if os.path.basename(common) == ".git":
+            roots.add(os.path.dirname(common))
+    return roots
+
+
+def remotes(path):
+    found = set()
+    for line in git(path, "remote", "-v").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            found.add(norm_remote(parts[1]))
+    return found
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def mentions(text, path):
+    return re.search(r"(?<![A-Za-z0-9._/-])" + re.escape(path) + r"(?![A-Za-z0-9._/-])", text) is not None
+
+
+roots = project_roots(project)
+remote_ids = remotes(project)
+matches = []
+if os.path.isdir(root_dir):
+    for name in sorted(os.listdir(root_dir)):
+        mailbox = os.path.join(root_dir, name)
+        if not os.path.isdir(mailbox):
+            continue
+        reasons = []
+        recorded = read(os.path.join(mailbox, ".state", "project")).strip()
+        if recorded and os.path.realpath(recorded) in roots:
+            reasons.append("project")
+        identity = norm_remote(read(os.path.join(mailbox, ".state", "identity")))
+        if identity and identity in remote_ids:
+            reasons.append("identity")
+        shared = read(os.path.join(mailbox, "briefs", "shared.md"))
+        if any(mentions(shared, root) for root in roots):
+            reasons.append("shared")
+        for dirpath, dirnames, filenames in os.walk(mailbox):
+            dirnames[:] = [d for d in dirnames if d not in ("artifacts", "briefs", "kickoff", ".state")]
+            if "session" not in filenames:
+                continue
+            cwd = ""
+            for line in read(os.path.join(dirpath, "session")).splitlines():
+                if line.startswith("cwd="):
+                    cwd = os.path.realpath(line[4:])
+            # Match the project itself, or a search from inside that project.
+            # A parent folder such as $HOME must not claim every mailbox under it.
+            if cwd and any(cwd == root or root.startswith(cwd + os.sep) for root in roots):
+                reasons.append("session")
+                break
+        if reasons:
+            matches.append((mailbox, reasons))
+
+if not matches:
+    sys.exit(1)
+if len(matches) > 1:
+    print("More than one mailbox matches this project:", file=sys.stderr)
+    for mailbox, reasons in matches:
+        print(f"  {mailbox} ({', '.join(reasons)})", file=sys.stderr)
+    sys.exit(2)
+print(matches[0][0])

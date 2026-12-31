@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Submit a one-line message to another agent's CLI session, as if the user had.
+# Uses Herdr when the agent registered from a Herdr pane, otherwise tmux.
+#
+#   wake-agent MAILBOX AGENT [MESSAGE]
+#
+# Exit 0: sent. Exit 3: cannot reach the session; ask the user to paste it.
+# Exit 4: not sent because the agent is busy or waiting on an approval prompt.
+set -euo pipefail
+mailbox=${1:?usage: wake-agent MAILBOX AGENT [MESSAGE]}
+agent=${2:?usage: wake-agent MAILBOX AGENT [MESSAGE]}
+message=${3:-"Check the mailbox for new notes addressed to you and continue your loop."}
+message=${message//$'\n'/ }
+file="$mailbox/$agent/session"
+
+fail() { echo "Cannot wake $agent: $1" >&2; echo "Ask the user to paste into the $agent CLI: $message" >&2; exit 3; }
+field() { sed -n "s/^$1=//p" "$file"; }
+
+[ -f "$file" ] || fail "no session registered."
+herdr_pane=$(field herdr_pane); tmux_pane=$(field tmux_pane); tmux_socket=$(field tmux_socket)
+
+# A Desktop pane ID looks like t7. desktop-bin/herdr reaches those panes.
+case "$herdr_pane" in t[0-9]*) PATH=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/desktop-bin:$PATH ;; esac
+if [ -n "$herdr_pane" ]; then
+  status=$(herdr agent get "$herdr_pane" 2>/dev/null | python3 -c \
+    'import json,sys; print(json.load(sys.stdin)["result"]["agent"]["agent_status"])' 2>/dev/null) \
+    || fail "no agent is running in Herdr pane $herdr_pane."
+  case "$status" in
+    working) echo "Not sent: $agent is working and will see its notes at its next check." >&2; exit 4 ;;
+    blocked) echo "Not sent: $agent is waiting on an approval prompt. Tell the user." >&2; exit 4 ;;
+  esac
+  herdr agent prompt "$herdr_pane" "$message" >/dev/null || fail "Herdr rejected the prompt."
+  echo "Sent to $agent (Herdr pane $herdr_pane, was $status)."
+  exit 0
+fi
+
+[ -n "$tmux_pane" ] || fail "its session is not running inside Herdr or tmux."
+t=(tmux); [ -n "$tmux_socket" ] && t=(tmux -S "$tmux_socket")
+running=$("${t[@]}" display-message -p -t "$tmux_pane" '#{pane_current_command}' 2>/dev/null) || fail "tmux pane $tmux_pane no longer exists."
+case "$running" in
+  bash|zsh|fish|sh|dash|nu|ksh) fail "pane $tmux_pane is at a shell prompt ($running), so its CLI has exited." ;;
+esac
+"${t[@]}" send-keys -t "$tmux_pane" -l -- "$message"
+sleep 0.3
+"${t[@]}" send-keys -t "$tmux_pane" Enter
+echo "Sent to $agent (tmux pane $tmux_pane, running $running)."

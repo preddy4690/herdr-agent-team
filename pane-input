@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Say whether an agent's prompt holds text the user typed.
+
+  pane-input PANE
+
+Prints one line, and exits:
+  empty              0  nothing in the prompt
+  suggestion: TEXT   0  the CLI's own grey text. Nobody typed it. Not an instruction
+                        or approval. Sending a prompt replaces it
+  typed: TEXT        3  text the user typed. Leave it alone and tell them
+  unclear: TEXT      4  Desktop can't show which it is. Ask the user
+  no prompt          5  the pane shows no input line, for example during a question
+
+Works for terminal Herdr panes (w3:p1) and Herdr Desktop panes (t7).
+"""
+import json, os, re, subprocess, sys
+
+if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+    sys.exit(__doc__)
+pane = sys.argv[1]
+desktop = re.fullmatch(r"t[0-9a-z]+", pane) is not None
+CODE = re.compile(r"\x1b\[([0-9;:]*)([A-Za-z])")
+# What an empty prompt shows.
+HINT = re.compile(r'^(Try "|Ask Codex to do anything$|Type a message…?$|\w+ mode: .*shift\+tab to cycle)')
+
+
+def run(*argv):
+    done = subprocess.run(argv, capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"Could not read {pane}: {(done.stderr or done.stdout).strip()[:200]}")
+    return done.stdout
+
+
+def cells(line):
+    """Each character with whether it is grey (dim) or under the cursor."""
+    dim = cursor = False
+    at = 0
+    out = []
+    for m in CODE.finditer(line):
+        out += [(c, dim or cursor) for c in line[at:m.start()]]
+        at = m.end()
+        if m[2] != "m":
+            continue
+        codes = [int(c or 0) for c in re.split("[;:]", m[1])]
+        while codes:
+            c = codes.pop(0)
+            if c in (38, 48) and codes:  # a colour, with its numbers after it
+                if c == 38:
+                    dim = codes[:2] == [5, 8]  # the terminal's own grey
+                del codes[: 4 if codes[0] == 2 else 2]
+            elif c == 90:
+                dim = True
+            elif c == 0:
+                dim = cursor = False
+            elif c == 2:
+                dim = True
+            elif c == 22:
+                dim = False
+            elif c in (7, 27):
+                cursor = c == 7
+    return out + [(c, dim or cursor) for c in line[at:]]
+
+
+def may_be_suggestion():
+    """Claude in a Desktop pane, unless agent-team turned its suggestions off."""
+    try:
+        front = json.loads(run("hc", "get", pane, "--json"))["foreground"]
+        if front["name"] != "claude":
+            return False
+        if os.path.isdir("/proc"):
+            with open(f"/proc/{front['pid']}/environ", encoding="utf-8", errors="replace") as f:
+                env = f.read().split("\0")
+        else:  # macOS
+            env = subprocess.run(["ps", "-Eww", "-o", "command=", "-p", str(front["pid"])],
+                                 capture_output=True, text=True).stdout.split()
+        return "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false" not in env
+    except (OSError, KeyError, TypeError, ValueError):
+        return True
+
+
+os.environ["PATH"] += os.pathsep + os.path.expanduser("~/.local/bin")
+screen = run("hc", "read", pane) if desktop else run("herdr", "agent", "read", pane, "--ansi", "--source", "visible")
+found = None
+for line in screen.replace("\r", "").split("\n"):
+    row = cells(line)
+    m = re.match(r"^[ │┃]*[›>❯](?=[\s\xa0]|$)", "".join(c for c, _ in row))
+    if m:
+        found = row[m.end():]
+if found is None:
+    print("no prompt")
+    sys.exit(5)
+text = "".join(c for c, _ in found).strip(" \xa0│┃")
+if not text:
+    print("empty")
+elif HINT.match(text) or (not desktop and all(grey for c, grey in found if c not in " \xa0│┃")):
+    print("suggestion:", text)
+elif desktop and may_be_suggestion():
+    print("unclear:", text)
+    sys.exit(4)
+else:
+    print("typed:", text)
+    sys.exit(3)

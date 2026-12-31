@@ -1,0 +1,19 @@
+#!/bin/bash
+# Start Codex on one signed-in account with --yolo.
+set -euo pipefail
+
+want=${1:-}
+shift || true
+
+if [[ -z $want ]]; then
+  echo "Usage: codex-account <personal|work> [codex args...]" >&2
+  exit 1
+fi
+
+home=$("$HOME/Development/agent-coordination/account-home" codex "$want")
+
+if [[ $home == - ]]; then
+  exec env -u CODEX_HOME OMARCHY_AGENT_CODEX_HOME= codex --yolo "$@"
+else
+  exec env CODEX_HOME="$home" OMARCHY_AGENT_CODEX_HOME="$home" codex --yolo "$@"
+fi

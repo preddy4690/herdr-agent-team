@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Find where this machine keeps your personal or work login.
+
+  account-home claude|codex personal|work    print the login's home
+  account-home claude|codex --email HOME     print who that home is signed in as
+
+The home is "-" for the normal ~/.claude or ~/.codex. accounts.json, next to this
+file, says which email is personal and which is work. The email is read from the
+login itself, because each machine names and orders its accounts differently.
+Exits 1 with a message if that account isn't signed in here.
+"""
+import base64, json, os, subprocess, sys
+
+home = os.path.expanduser("~")
+here = os.path.dirname(os.path.realpath(__file__))
+root = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local/state"),
+                    "omarchy/agents/accounts")
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def keychain():
+    """On a Mac, Claude can keep the login in the Keychain instead of a file."""
+    return sys.platform == "darwin" and subprocess.run(
+        ["security", "find-generic-password", "-s", "Claude Code-credentials"], capture_output=True).returncode == 0
+
+
+def email(provider, where):
+    """Who a home is signed in as, or "" when it holds no usable login."""
+    if provider == "claude":
+        folder = os.path.join(home, ".claude") if where == "-" else where
+        profile = os.path.join(home, ".claude.json") if where == "-" else os.path.join(where, ".claude.json")
+        if not (load(os.path.join(folder, ".credentials.json")).get("claudeAiOauth") or {}).get("refreshToken") \
+                and not (where == "-" and keychain()):
+            return ""
+        return (load(profile).get("oauthAccount") or {}).get("emailAddress") or ""
+    folder = os.path.join(home, ".codex") if where == "-" else where
+    token = (load(os.path.join(folder, "auth.json")).get("tokens") or {}).get("id_token") or ""
+    try:
+        part = token.split(".")[1]
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))).get("email") or ""
+    except (IndexError, ValueError):
+        return ""
+
+
+if len(sys.argv) < 3 or sys.argv[1] not in ("claude", "codex"):
+    sys.exit(__doc__)
+provider, want = sys.argv[1], sys.argv[2].lower()
+if want == "--email":
+    print(email(provider, sys.argv[3]))
+    sys.exit()
+want = {"main": "personal"}.get(want, want)
+wanted = (load(os.path.join(here, "accounts.json")).get(provider) or {}).get(want)
+if not wanted:
+    sys.exit(f"accounts.json has no {want} account for {provider}.")
+
+added = [a["home"] for a in load(os.path.join(root, provider + ".json")).get("accounts", []) if a.get("home")]
+usual = ["-"] + ([os.path.join(root, "claude/.primary")] if provider == "claude" else [])
+# Prefer an account's own home over a copy Omarchy has moved into ~/.claude.
+for where in (usual + added if want == "personal" else added + usual):
+    if email(provider, where).lower() == wanted.lower():
+        print(where)
+        sys.exit()
+name = {"claude": "Claude", "codex": "Codex"}[provider]
+how = f"This Mac keeps one {name} login. To change it, open {provider} and use /login." if sys.platform == "darwin" and provider == "claude" \
+    else f"This Mac keeps one {name} login. To change it, run: codex login" if sys.platform == "darwin" \
+    else f"Sign in with: omarchy agent account add {provider} {want.capitalize()}"
+print(f"{name} isn't signed in as {wanted} ({want}) on this machine.\n{how}", file=sys.stderr)
+sys.exit(1)

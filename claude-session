@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Find the Claude session to continue and the account that started it.
+
+  claude-session PROJECT_DIR [SESSION_ID]
+
+Prints "SESSION_ID<TAB>CONFIG_HOME<TAB>SESSION_DIR<TAB>ACCOUNT", or nothing if
+there is no session. CONFIG_HOME is "-" for the normal ~/.claude. Exits 4 with a
+message if the account that started the session is not signed in here.
+"""
+import glob, json, os, re, subprocess, sys
+
+home = os.path.expanduser("~")
+folder, wanted = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "")
+projects = os.path.join(home, ".claude/projects")
+accounts = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local/state"),
+                        "omarchy/agents/accounts")
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def keychain():
+    """On a Mac, Claude can keep the login in the Keychain instead of a file."""
+    return sys.platform == "darwin" and subprocess.run(
+        ["security", "find-generic-password", "-s", "Claude Code-credentials"], capture_output=True).returncode == 0
+
+
+def inspect(path):
+    """First owner, first folder and entry point recorded in a transcript."""
+    owner = cwd = entry = None
+    with open(path, "rb") as f:
+        for n, line in enumerate(f):
+            if n > 400 or (owner and cwd):
+                break
+            if b'"session-owner"' not in line and b'"cwd"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get("type") == "session-owner":
+                owner = owner or d.get("accountUuid")
+            elif d.get("cwd"):
+                cwd, entry = cwd or d["cwd"], entry or d.get("entrypoint")
+    return owner, cwd, entry
+
+
+found = None
+pattern = f"*/{glob.escape(wanted)}.jsonl" if wanted else re.sub(r"[^A-Za-z0-9]", "-", folder) + "/*.jsonl"
+for path in sorted(glob.glob(os.path.join(projects, pattern)), key=os.path.getmtime, reverse=True):
+    owner, cwd, entry = inspect(path)
+    # Without an ID, skip background runs and other folders with a similar name.
+    if wanted or (entry == "cli" and cwd == folder):
+        found = os.path.basename(path)[:-6], owner, cwd or folder
+        break
+if not found:
+    sys.exit()
+sid, owner, cwd = found
+
+# Resume on the home that still holds the account which started the session.
+# Personal prefers ~/.claude, then the parked personal home. Work prefers its
+# own home. A seated ~/.claude is used only when that login is the owner.
+homes = [("-", os.path.join(home, ".claude.json"), os.path.join(home, ".claude"))]
+stores = [os.path.join(accounts, "claude/.primary")]
+stores += [a["home"] for a in load(os.path.join(accounts, "claude.json")).get("accounts", []) if a.get("home")]
+homes += [(h, os.path.join(h, ".claude.json"), h) for h in dict.fromkeys(stores)]
+matched = []
+for name, profile, login in homes:
+    who = load(profile).get("oauthAccount") or {}
+    signed_in = (load(os.path.join(login, ".credentials.json")).get("claudeAiOauth") or {}).get("refreshToken") \
+        or (name == "-" and keychain())
+    if signed_in and (not owner or who.get("accountUuid") == owner):
+        matched.append((name, who.get("emailAddress") or "?"))
+if matched:
+    # Prefer the account's own home over a seated copy in ~/.claude.
+    name, email = matched[-1] if len(matched) > 1 and matched[0][0] == "-" else matched[0]
+    print(sid, name, cwd, email, sep="\t")
+    sys.exit()
+
+known = (load(os.path.join(home, ".claude.json")).get("knownAccounts") or {}).get(owner) or {}
+print(f"This Claude session was started as {known.get('emailAddress') or owner}, which isn't signed in here.\n"
+      "Sign that account in first: omarchy agent account add claude Work", file=sys.stderr)
+sys.exit(4)

@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Find the Codex session to continue and the account it belongs to.
+
+  codex-session PROJECT_DIR [SESSION_ID]
+
+Prints "SESSION_ID<TAB>CODEX_HOME<TAB>SESSION_DIR", or nothing if there is none.
+A session that is open somewhere keeps the account it is running on, because
+opening it on a second account at the same time could damage its history.
+"""
+import glob, json, os, sqlite3, sys
+
+home = os.path.expanduser("~")
+main = os.path.join(home, ".codex")
+folder, wanted = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else "")
+owners = {}
+try:
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local/state")
+    with open(os.path.join(state, "omarchy/agents/accounts/codex.json")) as f:
+        for a in json.load(f)["accounts"]:
+            owners[a.get("accountId")] = main if a.get("primary") else a.get("home")
+except (OSError, ValueError, KeyError):
+    pass
+
+best = None
+for h in dict.fromkeys([main, *filter(None, owners.values())]):
+    try:
+        db = sqlite3.connect(f"file:{h}/state_5.sqlite?mode=ro", uri=True, timeout=3)
+        where, arg = ("id = ?", wanted) if wanted else (
+            "cwd = ? and archived = 0 and source in ('cli', 'vscode')", folder)
+        row = db.execute("select updated_at, id, cwd, creator_account_id from threads "
+                         f"where {where} order by updated_at desc limit 1", (arg,)).fetchone()
+    except sqlite3.Error:
+        continue
+    if row and (best is None or row[0] > best[0][0]):
+        best = (row, h)
+if not best:
+    sys.exit()
+(_, sid, cwd, owner), found_in = best
+
+account = None
+for fd in glob.glob("/proc/[0-9]*/fd/*"):
+    try:
+        target = os.readlink(fd)
+        if sid in target and target.endswith(".jsonl"):
+            with open(fd.split("/fd/")[0] + "/environ", "rb") as f:
+                env = dict(e.split(b"=", 1) for e in f.read().split(b"\0") if b"=" in e)
+            account = env.get(b"CODEX_HOME", b"").decode() or main
+            break
+    except OSError:
+        continue
+print(sid, account or owners.get(owner) or found_in, cwd, sep="\t")

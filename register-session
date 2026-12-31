@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Record how to reach this agent's current CLI session. Run it from inside the
+# agent's own session at startup and again whenever a new session takes over.
+#
+#   register-session MAILBOX AGENT [SESSION_ID] [--pane HERDR_PANE]
+#
+# Inside Herdr the pane and session ID are detected automatically. Inside tmux
+# the pane is detected. Codex runs its commands from a shared background server
+# that doesn't know its pane, so pass --pane if you were told it; otherwise the
+# pane is used only if it is the one Herdr pane running that agent in this folder.
+# Writes MAILBOX/AGENT/session and appends to session.log.
+set -euo pipefail
+pane=""; args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pane) pane=${2:?--pane needs a Herdr pane ID}; shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- "${args[@]}"
+mailbox=${1:?usage: register-session MAILBOX AGENT [SESSION_ID]}
+agent=${2:?usage: register-session MAILBOX AGENT [SESSION_ID]}
+session_id=${3:-}
+[ -d "$mailbox/$agent" ] || { echo "No folder for '$agent' in $mailbox" >&2; exit 2; }
+
+herdr_pane=$pane
+# A Desktop pane ID looks like t7. desktop-bin/herdr reaches those panes.
+case "$herdr_pane" in t[0-9]*) PATH=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/desktop-bin:$PATH ;; esac
+# A shared Codex server may carry the pane of whichever window started it, so
+# for Codex the inherited pane is not trusted.
+if [ -z "$herdr_pane" ] && [ "$agent" != codex ] && [ "${HERDR_ENV:-}" = 1 ]; then
+  herdr_pane=${HERDR_PANE_ID:-}
+fi
+if [ -z "$herdr_pane" ] && [ -z "${TMUX_PANE:-}" ]; then
+  herdr_pane=$(herdr agent list 2>/dev/null | python3 -c '
+import json, sys
+found = [a["pane_id"] for a in json.load(sys.stdin)["result"]["agents"]
+         if a.get("agent") == sys.argv[1] and sys.argv[2] in (a.get("cwd"), a.get("foreground_cwd"))]
+print(found[0] if len(found) == 1 else "")' "$agent" "$PWD" 2>/dev/null || true)
+fi
+pane_cwd=$PWD
+if [ -n "$herdr_pane" ]; then
+  if [ -z "$session_id" ]; then
+    session_id=$(herdr agent get "$herdr_pane" 2>/dev/null | python3 -c \
+      'import json,sys; print(json.load(sys.stdin)["result"]["agent"]["agent_session"]["value"])' 2>/dev/null || true)
+  fi
+  pane_cwd=$(herdr agent get "$herdr_pane" 2>/dev/null | python3 -c \
+    'import json,sys; a=json.load(sys.stdin)["result"]["agent"]; print(a.get("foreground_cwd") or a.get("cwd") or "")' 2>/dev/null || true)
+  pane_cwd=${pane_cwd:-$PWD}
+fi
+session_id=${session_id:-unknown}
+tmux_pane=${TMUX_PANE:-}
+tmux_socket=${TMUX:-}; tmux_socket=${tmux_socket%%,*}
+
+tmp=$(mktemp "$mailbox/$agent/.session.XXXXXX")
+{
+  echo "agent=$agent"
+  echo "session_id=$session_id"
+  echo "herdr_pane=$herdr_pane"
+  echo "tmux_pane=$tmux_pane"
+  echo "tmux_socket=$tmux_socket"
+  echo "cwd=$pane_cwd"
+  echo "registered=$(date +%Y-%m-%dT%H:%M:%S%z)"
+} > "$tmp"
+mv -f "$tmp" "$mailbox/$agent/session"
+via=none; [ -n "$tmux_pane" ] && via="tmux $tmux_pane"; [ -n "$herdr_pane" ] && via="herdr $herdr_pane"
+echo "$(date +%Y-%m-%dT%H:%M:%S%z) session_id=$session_id pane=$via cwd=$pane_cwd" >> "$mailbox/$agent/session.log"
+
+if [ "$via" = none ]; then
+  echo "Registered $agent: session $session_id. Not inside Herdr or tmux, so this session cannot be woken directly."
+else
+  echo "Registered $agent: session $session_id, reachable through $via."
+fi

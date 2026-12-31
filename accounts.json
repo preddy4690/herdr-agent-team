@@ -1,0 +1,4 @@
+{
+  "claude": { "personal": "you@example.com", "work": "you@example.com" },
+  "codex": { "personal": "you@example.com", "work": "you@example.com" }
+}

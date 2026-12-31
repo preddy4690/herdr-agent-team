@@ -1,0 +1,4 @@
+#!/bin/bash
+# Personal Codex, yolo mode. Extra args are passed through: cyp resume
+set -euo pipefail
+exec "$HOME/.local/bin/codex-account" personal "$@"

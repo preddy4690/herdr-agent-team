@@ -1,0 +1,4 @@
+#!/bin/bash
+# Personal Claude, skip permissions. Extra args pass through: cxp --continue
+set -euo pipefail
+exec "$HOME/.local/bin/claude-account" personal "$@"

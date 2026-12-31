@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""List worktrees, and remove only the ones that are done.
+
+  agent-worktrees [--prune] [PROJECT_DIR]
+  agent-worktrees [--prune] --all       every repository in ~/Development
+
+A worktree is done when all of these are true:
+  - it is clean, and no process is using it
+  - its commits are on the main branch, or its pull request is merged and it has
+    no commits added after that
+  - it is at least a day old, if its branch has no commits of its own
+  - it has no ignored data folder, and no settings, such as keys in a .env file,
+    that the primary checkout lacks
+
+The primary checkout and any folder named in KEEP are never removed.
+Removing a worktree keeps its branch.
+"""
+import json, os, re, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
+
+# Folder names to never remove, for example {"my-app-local"}.
+KEEP = set()
+
+
+# Ignored folders that may hold something no build can recreate.
+DATA = re.compile(r"(^|/)(data|uploads|captures|recordings|backups?)/$")
+
+
+def run(cwd, *args, check=True):
+    proc = subprocess.run(["git", "-C", cwd, *args], text=True, capture_output=True)
+    if check and proc.returncode != 0:
+        raise SystemExit(proc.stderr.strip() or f"git {' '.join(args)} failed")
+    return proc
+
+
+def worktrees(root):
+    trees, cur = [], {}
+    for line in run(root, "worktree", "list", "--porcelain").stdout.splitlines() + [""]:
+        if not line:
+            if cur:
+                trees.append(cur)
+                cur = {}
+            continue
+        if line.startswith("worktree "):
+            cur["path"] = line[9:]
+        elif line.startswith("HEAD "):
+            cur["head"] = line[5:]
+        elif line.startswith("branch "):
+            cur["branch"] = line[7:].removeprefix("refs/heads/")
+        elif line == "detached":
+            cur["branch"] = ""
+    return trees
+
+
+def dirty_count(path):
+    out = run(path, "status", "--porcelain").stdout
+    return len([line for line in out.splitlines() if line.strip()])
+
+
+def busy_folders():
+    """The folder of every running process, or None when that can't be read."""
+    if not os.path.isdir("/proc"):  # macOS
+        out = subprocess.run(["/usr/sbin/lsof", "-a", "-u", str(os.getuid()), "-d", "cwd", "-Fn"],
+                             text=True, capture_output=True).stdout
+        return {line[1:] for line in out.splitlines() if line.startswith("n")} or None
+    found = set()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            found.add(os.path.realpath(os.readlink(f"/proc/{pid}/cwd")))
+        except OSError:
+            pass
+    return found
+
+
+def main_branches(root):
+    """The main branch of each remote, or the local one when there is no remote."""
+    found = []
+    for remote in run(root, "remote").stdout.split():
+        head = run(root, "symbolic-ref", "-q", "--short", f"refs/remotes/{remote}/HEAD", check=False).stdout.strip()
+        for ref in (head, f"{remote}/main", f"{remote}/master"):
+            if ref and run(root, "rev-parse", "-q", "--verify", f"refs/remotes/{ref}", check=False).returncode == 0:
+                found.append(f"refs/remotes/{ref}")
+                break
+    if not found:
+        found = [f"refs/heads/{b}" for b in ("main", "master")
+                 if run(root, "rev-parse", "-q", "--verify", f"refs/heads/{b}", check=False).returncode == 0][:1]
+    return found
+
+
+def merged_prs(root):
+    """The last commit of each merged pull request, by branch name."""
+    found = {}
+    for remote in run(root, "remote").stdout.split():
+        url = run(root, "remote", "get-url", remote, check=False).stdout.strip()
+        repo = re.search(r"github\.com[:/]([^/]+/[^/]+?)(\.git)?/?$", url)
+        if not repo:
+            continue
+        try:
+            proc = subprocess.run(
+                ["gh", "pr", "list", "-R", repo[1], "--state", "merged", "--limit", "1000",
+                 "--json", "headRefName,headRefOid"],
+                text=True, capture_output=True, timeout=60)
+            for row in json.loads(proc.stdout) if proc.returncode == 0 else []:
+                found.setdefault(row["headRefName"], []).append(row["headRefOid"])
+        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            print(f"Could not read merged pull requests of {repo[1]}. Worktrees that need them are kept.", file=sys.stderr)
+    return found
+
+
+def is_in(root, rev, other):
+    return run(root, "merge-base", "--is-ancestor", rev, other, check=False).returncode == 0
+
+
+def is_new(root, path, branch):
+    """True for a day after a worktree is made, while its branch has no commits of its own."""
+    if branch:
+        reflog = run(root, "reflog", "show", "--format=%gs", f"refs/heads/{branch}", check=False).stdout
+        moves = ("branch: Created from", "branch: Reset", "checkout: moving from")
+        if any(line.strip() and not line.startswith(moves) for line in reflog.splitlines()):
+            return False
+    try:
+        return time.time() - os.stat(os.path.join(path, ".git")).st_mtime < 86400
+    except OSError:
+        return True
+
+
+def settings(path):
+    """The names set in one .env file."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return set(re.findall(r"^\s*(?:export\s+)?(\w+)\s*=\s*[^\s#]", f.read(), re.M))
+    except OSError:
+        return set()
+
+
+def only_here(root, path):
+    """Ignored data folders, and settings or key files the primary checkout lacks."""
+    found = []
+    for line in run(path, "status", "--porcelain", "--ignored").stdout.splitlines():
+        name = line[3:].strip('"')
+        base = os.path.basename(name)
+        if not line.startswith("!!"):
+            continue
+        if name.endswith("/"):
+            if DATA.search(name) and any(files for _, _, files in os.walk(os.path.join(path, name))):
+                found.append(name)
+            continue
+        if re.match(r"\.env(\..*)?$|.*\.env$", base):
+            if settings(os.path.join(path, name)) - settings(os.path.join(root, name)):
+                found.append(name)
+        elif re.search(r"\.(pem|key|p12|pfx|tfstate|tfvars|db|sqlite3?)$", base) and not os.path.exists(os.path.join(root, name)):
+            found.append(name)
+    return found
+
+
+def classify(root, tree, mains, merged, busy):
+    path, branch = tree["path"], tree.get("branch") or ""
+    row = {"path": path, "branch": branch or "(detached)", "dirty": 0, "action": "keep"}
+    if not os.path.isdir(path):
+        return row | {"reason": "its folder is missing"}
+    head, real = tree["head"], os.path.realpath(path)
+    row["dirty"] = dirty = dirty_count(path)
+    pulls = merged.get(branch, []) if branch else []
+    if real == os.path.realpath(root) or os.path.basename(path) in KEEP:
+        reason = "primary or long-lived checkout"
+    elif dirty:
+        reason = f"{dirty} uncommitted path{'s' if dirty != 1 else ''}"
+    elif busy is None or any(f == real or f.startswith(real + os.sep) for f in busy):
+        reason = "a process is using it"
+    elif not any(is_in(root, head, ref) for ref in mains + pulls):
+        reason = "has commits added after its pull request merged" if pulls else "not merged yet"
+    elif is_new(root, path, branch):
+        reason = "made in the last day, no commits yet"
+    elif keys := only_here(root, path):
+        reason = f"merged, but removing it would lose: {', '.join(keys)}"
+    else:
+        return row | {"action": "prune", "reason": "clean and merged"}
+    return row | {"reason": reason}
+
+
+def tidy(target, prune):
+    root = worktrees(run(target, "rev-parse", "--show-toplevel").stdout.strip())[0]["path"]
+    for remote in run(root, "remote").stdout.split():
+        run(root, "fetch", remote, "--quiet", check=False)
+    mains = main_branches(root)
+    if not mains:
+        raise SystemExit(f"No main branch found in {root}.")
+    merged, busy = merged_prs(root), busy_folders()
+    with ThreadPoolExecutor(8) as pool:
+        def check(tree):
+            try:
+                return classify(root, tree, mains, merged, busy)
+            except SystemExit:  # another agent is removing it, or it is damaged
+                return {"path": tree["path"], "branch": tree.get("branch") or "(detached)", "dirty": 0,
+                        "action": "keep", "reason": "it can't be read"}
+
+        rows = list(pool.map(check, worktrees(root)))
+    print(f"{'ACTION':<6} {'DIRTY':>5}  {'BRANCH':<42} PATH")
+    for row in rows:
+        print(f"{row['action']:<6} {row['dirty']:>5}  {row['branch']:<42} {row['path']}")
+        print(f"       {row['reason']}")
+    ready = [row for row in rows if row["action"] == "prune"]
+    print(f"{len(rows)} worktrees, {sum(1 for row in rows if row['dirty'])} dirty, {len(ready)} ready to remove")
+    if ready and not prune:
+        print("Remove the ready ones with: agent-worktrees --prune")
+    for row in ready if prune else []:
+        done = run(root, "worktree", "remove", row["path"], check=False)
+        print(f"removed {row['path']}" if done.returncode == 0 else f"kept {row['path']}: {done.stderr.strip()}")
+
+
+def main():
+    prune = every = False
+    target = os.getcwd()
+    for arg in sys.argv[1:]:
+        if arg == "--prune":
+            prune = True
+        elif arg == "--all":
+            every = True
+        elif arg in ("-h", "--help"):
+            print(__doc__.strip())
+            return
+        elif arg.startswith("-"):
+            raise SystemExit(f"Unknown option: {arg}")
+        else:
+            target = arg
+    if not every:
+        return tidy(target, prune)
+    base = os.path.expanduser("~/Development")
+    for name in sorted(os.listdir(base)):
+        path = os.path.join(base, name)
+        if os.path.isdir(os.path.join(path, ".git")) and len(worktrees(path)) > 1:
+            print(f"\n{name}")
+            try:
+                tidy(path, prune)
+            except SystemExit as problem:
+                print(problem)
+
+
+if __name__ == "__main__":
+    main()

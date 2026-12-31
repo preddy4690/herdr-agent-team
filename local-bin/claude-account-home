@@ -1,0 +1,5 @@
+#!/bin/bash
+# Print the Claude home for personal or work: "-" for the normal ~/.claude,
+# otherwise that account's own folder. A session pins this home and keeps it.
+set -euo pipefail
+exec "$HOME/Development/agent-coordination/account-home" claude "${1:?Usage: claude-account-home <personal|work>}"

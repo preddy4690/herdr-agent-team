@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Block until another agent publishes a note addressed to AGENT (or to "all"),
+# then print the new note paths. Exits quietly after TIMEOUT seconds.
+#
+#   wait-for-notes MAILBOX AGENT [TIMEOUT_SECONDS]
+#
+# Notes are named NNN-TYPE-to-RECIPIENT[+RECIPIENT].md inside each agent's folder.
+# Read state is kept in MAILBOX/AGENT/.last-check, so a rerun only shows newer notes.
+set -euo pipefail
+
+mailbox=${1:?usage: wait-for-notes MAILBOX AGENT [TIMEOUT_SECONDS]}
+agent=${2:?usage: wait-for-notes MAILBOX AGENT [TIMEOUT_SECONDS]}
+timeout=${3:-90}
+
+[ -d "$mailbox/$agent" ] || { echo "No folder for '$agent' in $mailbox" >&2; exit 2; }
+
+marker="$mailbox/$agent/.last-check"
+pending="$mailbox/$agent/.last-check.pending"
+pattern="-to-([a-z0-9+]*[+])?($agent|all)([+][a-z0-9+]*)?[.]md$"
+deadline=$(( $(date +%s) + timeout ))
+
+while :; do
+  touch "$pending"
+  newer=()
+  [ -e "$marker" ] && newer=(-newer "$marker")
+  found=$(find "$mailbox" -mindepth 2 -maxdepth 2 -type f -name '[0-9]*.md' \
+            -not -path "$mailbox/$agent/*" -not -path "$mailbox/briefs/*" \
+            -not -path "$mailbox/kickoff/*" -not -path "$mailbox/artifacts/*" \
+            ${newer[@]+"${newer[@]}"} | grep -E -- "$pattern" | sort || true)
+  if [ -n "$found" ]; then
+    mv -f "$pending" "$marker"
+    echo "New notes for $agent:"
+    echo "$found"
+    exit 0
+  fi
+  rm -f "$pending"
+  [ "$(date +%s)" -ge "$deadline" ] && { echo "No new notes for $agent."; exit 0; }
+  sleep 5
+done
