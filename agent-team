@@ -273,7 +273,7 @@ still_open() {
   local agent pid p title
   for agent in "${team[@]}"; do
     [ "$agent" != codex ] || continue
-    for pid in $(pgrep -u "$USER" -x "$agent" || true); do
+    for pid in $(pgrep -u "$(id -u)" -x "$agent" || true); do
       [ "$(folder_of "$pid")" = "$dir" ] || continue
       p=$pid; title=""
       while [ "${p:-0}" -gt 1 ] && [ -z "$title" ]; do
