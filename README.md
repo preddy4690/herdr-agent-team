@@ -4,23 +4,36 @@
 
 **Before you run it:** every agent starts with its permission prompts turned off (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`). They can run commands and change files without asking. To keep the prompts, remove those options from `skip_prompts` in `agent-team`, and from `local-bin/claude-account` and `local-bin/codex-account`.
 
-## Set up
+## Install
 
-1. Install [Herdr](https://github.com/herdrdev/herdr), `git`, `jq`, `python3`, and the agent CLIs you use. You need Codex and at least one of `claude`, `agy` or `grok`. Sign in to each one. This was built with Herdr 0.9.5 on Linux. On a Mac, also run `brew install bash`. With the GitHub CLI (`gh`) signed in, `agent-worktrees` can also spot merged pull requests.
-2. Clone this repository to exactly `~/Development/agent-coordination`. The instructions refer to that path:
-   ```
-   git clone https://github.com/preddy4690/herdr-agent-team.git ~/Development/agent-coordination
-   ```
-3. Link the commands. `ln` stops if you already have a file with one of these names:
-   ```
-   mkdir -p ~/.local/bin
-   cd ~/Development/agent-coordination
-   ln -s "$PWD"/agent-team "$PWD"/agent-worktrees "$PWD"/local-bin/* ~/.local/bin/
-   ```
-   Make sure `~/.local/bin` is on your PATH.
-4. In `accounts.json`, enter the emails you sign in to Claude and Codex with. Don't commit that change to a public copy. If you have one account, use it for both personal and work.
-5. In `PROJECT-KICKOFF.md`, edit the **Team** line to list your agents. In `team-models`, set models your accounts can use.
-6. Optional: `./team-rules --check` shows which of your global agent instruction files would get the team rules. `./team-rules` adds them and backs up the files it changes.
+Run this on Linux or a Mac:
+
+```
+curl -fsSL https://raw.githubusercontent.com/preddy4690/herdr-agent-team/main/install.sh | bash
+```
+
+Or paste this to Claude Code, Codex or another agent:
+
+```
+Install https://github.com/preddy4690/herdr-agent-team by following its INSTALL.md.
+```
+
+The installer puts this repository in `~/Development/agent-coordination`, links the commands into `~/.local/bin` and fills in your account emails from the logins it finds. It doesn't use sudo, replace your files or start any agents. At the end it lists anything left for you to do. Run it again at any time to update.
+
+You need:
+
+- `git`, `jq`, `python3` and `curl`. On a Mac, also `brew install bash`.
+- [Herdr](https://herdr.dev). To install it in the same step, end the command with `| bash -s -- --with-herdr`. This was built with Herdr 0.9.5.
+- Codex, plus at least one of `claude`, `agy` or `grok`, each signed in. Agents you don't have are skipped.
+
+Optional:
+
+- `team-models` sets the model and effort for each agent. Change any that your accounts can't use.
+- `accounts.json` says which email is personal and which is work. It stays on your machine. If you have one account, both are the same.
+- `./team-rules --check` shows which of your global agent instruction files would get the team rules. `./team-rules` adds them and backs up the files it changes.
+- With the GitHub CLI (`gh`) signed in, `agent-worktrees` can also spot merged pull requests.
+
+To uninstall, delete `~/Development/agent-coordination` and the links to it in `~/.local/bin`.
 
 ## Start a team
 
@@ -50,3 +63,7 @@ The new session opens in the same pane, reads the mailbox and carries on. This n
 - `agent-team --help` lists every option.
 
 `--desktop` needs Herdr Desktop. Keeping two accounts signed in on one machine relies on Omarchy's agent accounts. Without Omarchy, plan on one account for each CLI.
+
+## License
+
+[MIT](LICENSE)
