@@ -25,7 +25,7 @@ import glob, json, os, re, shlex, shutil, subprocess, sys, time, uuid
 
 HOME = os.path.expanduser("~")
 BIN = os.path.join(HOME, ".local/bin")
-KINDS = {"codex", "claude", "agy", "grok"}
+KINDS = {"codex", "claude", "agy", "grok", "kimi"}
 SHELLS = {"bash", "zsh", "fish", "sh", "dash", "nu", "ksh"}
 SETTLED = ["idle", "done", "blocked"]
 
@@ -259,6 +259,12 @@ def session_id(kind, pid):
         elif kind == "grok":
             with open(os.path.join(HOME, ".grok/active_sessions.json")) as f:
                 return next((s["session_id"] for s in json.load(f) if s.get("pid") == pid), None)
+        elif kind == "kimi":
+            base = os.environ.get("KIMI_CODE_HOME") or os.path.join(HOME, ".kimi-code")
+            for path in glob.glob(os.path.join(base, "locks/sessions/*.lock")):
+                with open(path) as f:
+                    if json.load(f).get("pid") == pid:
+                        return os.path.basename(path)[:-5]
         elif kind == "agy" and not os.path.isdir("/proc"):  # macOS
             for path in open_files(pid):
                 if re.search(r"/antigravity-cli/presence/[^/]+\.lock$", path):

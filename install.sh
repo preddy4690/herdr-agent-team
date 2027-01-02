@@ -70,8 +70,8 @@ main() {
     todo "Install a newer bash: brew install bash"
   fi
   command -v codex >/dev/null 2>&1 || todo "Install Codex. It coordinates the team."
-  for c in claude agy grok; do ! command -v "$c" >/dev/null 2>&1 || workers="$workers $c"; done
-  [ -n "$workers" ] || todo "Install at least one of claude, agy or grok."
+  for c in claude agy grok kimi; do ! command -v "$c" >/dev/null 2>&1 || workers="$workers $c"; done
+  [ -n "$workers" ] || todo "Install at least one of claude, agy, grok or kimi."
 
   fill_accounts "$dir"
   for c in codex claude; do
