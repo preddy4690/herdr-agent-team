@@ -1,8 +1,8 @@
 # Herdr agent team: setup and handoff
 
-`agent-team` opens one Herdr workspace for a project, with a pane for each agent. Codex coordinates. Claude, agy and Grok do the work in panes you can watch. They share notes in a mailbox at `~/.local/state/agent-handoffs/<project-id>/`, so a new session can pick up where the last one stopped.
+`agent-team` opens one Herdr workspace for a project, with a pane for each agent. Codex coordinates unless you name another agent with `--coordinator`. Claude, agy and a verifier, Grok or Kimi, do the work in panes you can watch. They share notes in a mailbox at `~/.local/state/agent-handoffs/<project-id>/`, so a new session can pick up where the last one stopped.
 
-**Before you run it:** every agent starts with its permission prompts turned off (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`). They can run commands and change files without asking. To keep the prompts, remove those options from `skip_prompts` in `agent-team`, and from `local-bin/claude-account` and `local-bin/codex-account`.
+**Before you run it:** every agent starts with its permission prompts turned off (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`). They can run commands and change files without asking. Kimi's `--yolo` still asks before risky actions. To keep the prompts, remove those options from `skip_prompts` in `agent-team`, and from `local-bin/claude-account` and `local-bin/codex-account`.
 
 ## Install
 
@@ -24,7 +24,7 @@ You need:
 
 - `git`, `jq`, `python3` and `curl`. On a Mac, also `brew install bash`.
 - [Herdr](https://herdr.dev). To install it in the same step, end the command with `| bash -s -- --with-herdr`. This was built with Herdr 0.9.5.
-- Codex, plus at least one of `claude`, `agy` or `grok`, each signed in. Agents you don't have are skipped.
+- Codex, plus at least one of `claude`, `agy`, `grok` or `kimi`, each signed in. Agents you don't have are skipped. `agent-team --coordinator claude` lets another agent coordinate, and `agent-team --verifier kimi` opens Kimi in Grok's place.
 
 Optional:
 

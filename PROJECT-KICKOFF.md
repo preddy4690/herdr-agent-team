@@ -4,7 +4,9 @@
 
 `agent-team` opens only the agents on that line that are installed on the machine it runs on, and the startup message names the ones it left out. Plan with the agents that are open. If a task in the mailbox belongs to one that isn't here, tell me who could take it over and wait for my answer before reassigning it.
 
-Coordination starts with `agent-team` in the project directory. That command opens the Herdr team, registers each session, and sends Codex this entire kickoff on every launch. For an existing mailbox it includes the resume instructions. Do not rely on a pasted startup prompt.
+Codex coordinates unless I name someone else: `agent-team --coordinator claude` makes claude the coordinator. The team has one verifier, and `agent-team --verifier kimi` opens kimi in grok's place. Both choices are remembered for the project folder, so a later `agent-team` there opens the same team.
+
+Coordination starts with `agent-team` in the project directory. That command opens the Herdr team, registers each session, and sends the coordinator this entire kickoff on every launch. For an existing mailbox it includes the resume instructions. Do not rely on a pasted startup prompt.
 
 A CLI started on its own is a normal session. `cyp`, `cyw`, `cxp`, `cxw`, `codex`, `claude`, and the other ordinary starts do not look up a mailbox, register a session, or begin coordination. They just do the work they are asked.
 
@@ -12,7 +14,7 @@ If this project already has a mailbox, `agent-team` continues the saved sessions
 
 `agent-team --desktop` opens the same team in Herdr Desktop, and every other option works with it. In those panes `herdr` is `~/Development/agent-coordination/desktop-bin/herdr`, which takes the same commands. Pane IDs there look like `t7`. Tell each worker this in its first prompt. A team can be open in terminal Herdr or in Desktop, not both.
 
-For a manually opened team, give the coordinator this file and the Herdr pane IDs. Codex delivers the assignments in those panes.
+For a manually opened team, give the coordinator this file and the Herdr pane IDs. The coordinator delivers the assignments in those panes.
 
 ## Wait for my first message
 
@@ -58,10 +60,12 @@ These roles are the same in every project. Change one only when I say so, and re
 | codex | Plan, coordination, integration, backend code review, final check | Designs UI, or takes feature tasks |
 | claude | Architecture, interaction design, all UI, the riskiest cross-cutting changes | Takes routine backend or routine tests |
 | agy | Backend, data and APIs, visual review of claude's UI, UI alternatives and assets | Reviews its own backend |
-| grok | Small to medium tasks with clear specs: tests, fixes, reproducing bugs, checking facts | Decides architecture, designs or approves UX, gives the final approval |
+| grok or kimi | Small to medium tasks with clear specs: tests, fixes, reproducing bugs, checking facts | Decides architecture, designs or approves UX, gives the final approval |
 
 - codex reviews backend. agy reviews UI in a browser, and codex reviews its code. claude or agy reviews anything codex wrote.
 - grok can rerun tests and report what it saw. That is evidence, not approval.
+- **grok or kimi.** One of them is the team's verifier. When kimi is open instead of grok, every rule here that names grok applies to kimi.
+- **Someone else coordinates.** When I start the team with another coordinator, that agent takes codex's row: plan, coordination, integration and the final check. It keeps its own row too, and a different agent reviews and makes the final check on anything it built. codex then works as a worker. It builds backend alongside agy and still reviews backend code it didn't write. Wherever this file names Codex or codex as the coordinator or supervisor, read the coordinator's name.
 - **A second claude, only when needed.** Add a separate claude session when the project's plan asks for a fresh security review, or when nobody else on the team is independent of the work. Otherwise codex or agy reviews. See "A separate reviewer" in step 3.
 - **Size of the team.** For a question or small fix, use one agent, plus a reviewer if code changes. That review is also the final check, so don't add a third agent. For a normal feature, one builder and one reviewer. Use the full team for large features and new UI.
 - **Someone isn't installed.** Without agy, claude builds the backend and codex does the visual review. Without claude, ask me before any UI work. grok never moves up to fill a gap.

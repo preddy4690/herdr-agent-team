@@ -4,7 +4,7 @@
 #
 #   connect-team --project DIR --coordinator NAME [--mailbox DIR] [--kickoff FILE] [--only AGENT] [--absent AGENT] AGENT=PANE ...
 #
-# Codex gets the whole handoff. It delegates to each visible worker itself.
+# The coordinator gets the whole handoff. It delegates to each visible worker itself.
 # A worker-only handoff asks the replacement to report to the live supervisor.
 set -euo pipefail
 # macOS comes with bash 3.2. Use the newer one from Homebrew there.
@@ -41,34 +41,33 @@ done
   exit 2
 }
 
-if [ "$coordinator" = codex ]; then
-  [ -s "$kickoff" ] && [ -r "$kickoff" ] || { echo "Cannot read $kickoff." >&2; exit 2; }
-  handoff=$(cat "$kickoff")
-  target=${only:-$coordinator}
-  [ -n "${pane[$target]:-}" ] || { echo "No pane for $target." >&2; exit 2; }
-  # A shared Codex server can inherit an unrelated Herdr workspace.
-  workspace=$(herdr agent get "${pane[$coordinator]}" | jq -er '.result.agent | select(.agent=="codex") | .workspace_id')
-  live=$(herdr pane list --workspace "$workspace")
-  bootstrap=""
-  for agent in "${!pane[@]}"; do
-    terminal=${started[$agent]:-}
-    if ! jq -e --arg id "${pane[$agent]}" --arg name "$agent" --arg ws "$workspace" --arg dir "$project" --arg target "$target" --arg term "$terminal" '
-      .result.panes[] | select(.workspace_id==$ws and .pane_id==$id and .agent==$name
-        and (.cwd==$dir or .foreground_cwd==$dir)
-        and ($term=="" or .terminal_id==$term)
-        and ((.agent_session.value // "")!="" or
-          ($term!="" and .label==$name and (.agent_status=="idle" or .agent_status=="done")))
-        and ($name!=$target or .agent_status=="idle" or .agent_status=="done"))
-    ' <<<"$live" >/dev/null; then
-      echo "Check $agent in ${pane[$agent]}. Could not verify the project, session or readiness." >&2
-      if [ "$agent" = "$target" ] || [ "$agent" = "$coordinator" ]; then exit 1; fi
-      pending+=" $agent=${pane[$agent]}"
-      unset 'pane[$agent]'
-    elif ! jq -e --arg id "${pane[$agent]}" '.result.panes[] | select(.pane_id==$id) | (.agent_session.value // "")!=""' <<<"$live" >/dev/null; then
-      bootstrap+=" $agent=${pane[$agent]}@$terminal"
-    fi
-  done
-fi
+[ -s "$kickoff" ] && [ -r "$kickoff" ] || { echo "Cannot read $kickoff." >&2; exit 2; }
+handoff=$(cat "$kickoff")
+target=${only:-$coordinator}
+[ -n "${pane[$target]:-}" ] || { echo "No pane for $target." >&2; exit 2; }
+# A shared Codex server can inherit an unrelated Herdr workspace.
+workspace=$(herdr agent get "${pane[$coordinator]}" | jq -er --arg name "$coordinator" '.result.agent | select(.agent==$name) | .workspace_id') || {
+  echo "Check $coordinator in ${pane[$coordinator]}. Herdr does not show it running there." >&2; exit 1; }
+live=$(herdr pane list --workspace "$workspace")
+bootstrap=""
+for agent in "${!pane[@]}"; do
+  terminal=${started[$agent]:-}
+  if ! jq -e --arg id "${pane[$agent]}" --arg name "$agent" --arg ws "$workspace" --arg dir "$project" --arg target "$target" --arg term "$terminal" '
+    .result.panes[] | select(.workspace_id==$ws and .pane_id==$id and .agent==$name
+      and (.cwd==$dir or .foreground_cwd==$dir)
+      and ($term=="" or .terminal_id==$term)
+      and ((.agent_session.value // "")!="" or
+        ($term!="" and .label==$name and (.agent_status=="idle" or .agent_status=="done")))
+      and ($name!=$target or .agent_status=="idle" or .agent_status=="done"))
+  ' <<<"$live" >/dev/null; then
+    echo "Check $agent in ${pane[$agent]}. Could not verify the project, session or readiness." >&2
+    if [ "$agent" = "$target" ] || [ "$agent" = "$coordinator" ]; then exit 1; fi
+    pending+=" $agent=${pane[$agent]}"
+    unset 'pane[$agent]'
+  elif ! jq -e --arg id "${pane[$agent]}" '.result.panes[] | select(.pane_id==$id) | (.agent_session.value // "")!=""' <<<"$live" >/dev/null; then
+    bootstrap+=" $agent=${pane[$agent]}@$terminal"
+  fi
+done
 
 # In Desktop, the same herdr commands go through an adapter. Say so once.
 desktop_note=""
@@ -76,7 +75,7 @@ if [ "$(command -v herdr)" = "$here/desktop-bin/herdr" ]; then
   desktop_note=" This team is in Herdr Desktop. In your pane, herdr is $here/desktop-bin/herdr, which takes the same commands. If 'command -v herdr' shows anything else, use that full path. Run its --skill for the differences. Terminal Herdr cannot see these panes."
 fi
 
-# Codex waits for the user before any work. A handoff replaces a session in the
+# The coordinator waits for the user before any work. A handoff replaces a session in the
 # middle of work the user already asked for, so that one carries on.
 if [ -n "$only" ]; then
   gate="agent-team sent this message because the user moved your session to another account. Carry on with the work they already asked for. If they had not asked for any, report who is ready and wait."
@@ -107,7 +106,7 @@ wait_for_answer() {
 
 prompt_agent() {
   local agent=$1 text=$2 reply status
-  if [ "$agent" = codex ] && [ "$agent" = "$coordinator" ]; then
+  if [ "$agent" = "$coordinator" ]; then
     if [ -n "$absent" ]; then
       text+=" Not installed on this machine, so not on this team: $absent. Don't wait for them or give them work. If the mailbox has open tasks they own, tell the user which and who here could take them over."
     fi
@@ -117,7 +116,13 @@ prompt_agent() {
     if [ -n "$bootstrap" ]; then
       text+=" Newly launched panes awaiting conversation IDs:$bootstrap. Verify the workspace, terminal ID, agent, project and ready prompt with herdr agent get and herdr agent read. Leave sign-in screens and pending input alone. An ID appears after a worker's first prompt, so record it once you have work for that worker. Don't prompt a worker just to get one."
     fi
-    text="You are Codex, the team supervisor and coordinator for $project in workspace $workspace. $gate Read the entire handoff below from $kickoff before acting. Once there is work, delegate only through visible Herdr panes with herdr agent prompt.$desktop_note $text"$'\n\n'"$handoff"
+    if [ "$coordinator" != codex ]; then
+      text+=" You coordinate this team in Codex's place. Wherever the handoff names Codex or codex as the coordinator or supervisor, that is you. Follow 'Someone else coordinates' under 'Who does what'."
+    fi
+    if [[ "$workers$pending " == *" kimi="* ]]; then
+      text+=" kimi is this team's verifier. It has the grok row in 'Who does what'."
+    fi
+    text="You are $coordinator, the team supervisor and coordinator for $project in workspace $workspace. $gate Read the entire handoff below from $kickoff before acting. Once there is work, delegate only through visible Herdr panes with herdr agent prompt.$desktop_note $text"$'\n\n'"$handoff"
   fi
   wait_for_answer "$agent" "${pane[$agent]}" || return 1
   if reply=$(herdr agent prompt "${pane[$agent]}" "$text" --wait --until working --until blocked --until done --timeout 30000); then
@@ -174,19 +179,11 @@ if [ -z "$only" ] || [ "$only" = "$coordinator" ]; then
   prompt_agent "$coordinator" "$coord_text" || failed=1
 fi
 
-# No worker may resume independent work before the supervisor delegates it.
-if [ "$coordinator" = codex ] && { [ -z "$only" ] || [ "$only" = codex ]; }; then
+# No worker may resume independent work before the supervisor delegates it. Only
+# a worker that was just replaced is told to report in.
+if [ -z "$only" ] || [ "$only" = "$coordinator" ] || [ ! -d "$mailbox/$only" ]; then
   exit "$failed"
 fi
-
-for agent in "${!pane[@]}"; do
-  [ "$agent" = "$coordinator" ] && continue
-  [ -n "$only" ] && [ "$agent" != "$only" ] && continue
-  [ -d "$mailbox/$agent" ] || continue
-  text="You are $agent on this project, with $coordinator as coordinator. This is a resume. The mailbox is $mailbox. Your Herdr pane is ${pane[$agent]}. Verify your session record. Show progress, questions and results in this pane and in the mailbox. Read $mailbox/briefs/shared.md, $mailbox/briefs/status.md, and $mailbox/$agent/state.md, then continue your open tasks.$desktop_note Work only on those tasks, in the worktree already assigned. When a task is done, open its pull request. After that pull request is merged and the worktree is clean, remove the worktree. Do not create a new mailbox."
-  if [ -n "$only" ]; then
-    text="You are $agent in ${pane[$agent]}. This is a worker handoff. Verify and register this session with register-session --pane ${pane[$agent]}. Read $mailbox/briefs/shared.md, $mailbox/briefs/status.md and $mailbox/$agent/state.md. Post a numbered FYI with your new pane and session. Show your open tasks and questions in this pane. Notify $coordinator in verified Herdr pane ${pane[$coordinator]} with herdr agent prompt when ready. Wait for the supervisor to confirm your assignment here before proceeding.$desktop_note"
-  fi
-  prompt_agent "$agent" "$text" || failed=1
-done
+text="You are $only in ${pane[$only]}. This is a worker handoff. Verify and register this session with register-session --pane ${pane[$only]}. Read $mailbox/briefs/shared.md, $mailbox/briefs/status.md and $mailbox/$only/state.md. Post a numbered FYI with your new pane and session. Show your open tasks and questions in this pane. Notify $coordinator in verified Herdr pane ${pane[$coordinator]} with herdr agent prompt when ready. Wait for the supervisor to confirm your assignment here before proceeding.$desktop_note"
+prompt_agent "$only" "$text" || failed=1
 exit "$failed"
