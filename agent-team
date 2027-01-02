@@ -337,7 +337,7 @@ skip_prompts() {
     claude|agy) echo --dangerously-skip-permissions ;;
     codex)      echo --yolo ;;
     grok)       echo --always-approve ;;
-    kimi)       echo --yolo ;;
+    kimi)       echo --auto ;;  # never ask; its --yolo still asks on risky actions
     *) echo "Don't know how to turn off permission prompts for $1; it will ask as usual." >&2 ;;
   esac
 }

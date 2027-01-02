@@ -2,7 +2,7 @@
 
 `agent-team` opens one Herdr workspace for a project, with a pane for each agent. Codex coordinates unless you name another agent with `--coordinator`. Claude, agy and a verifier, Grok or Kimi, do the work in panes you can watch. They share notes in a mailbox at `~/.local/state/agent-handoffs/<project-id>/`, so a new session can pick up where the last one stopped.
 
-**Before you run it:** every agent starts with its permission prompts turned off (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`). They can run commands and change files without asking. Kimi's `--yolo` still asks before risky actions. To keep the prompts, remove those options from `skip_prompts` in `agent-team`, and from `local-bin/claude-account` and `local-bin/codex-account`.
+**Before you run it:** every agent starts with its permission prompts turned off (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`, `--auto`). They can run commands and change files without asking. To keep the prompts, remove those options from `skip_prompts` in `agent-team`, and from `local-bin/claude-account` and `local-bin/codex-account`.
 
 ## Install
 
